@@ -1,4 +1,4 @@
-"""通信子系统：设备、分帧、解析/格式化、Modbus 数据点、触发规则与检测握手。"""
+"""通信子系统：设备、分帧、解析/格式化、Modbus 数据点、倍福 ADS、触发规则与检测握手。"""
 from .base import CommDevice, CommError, Peer
 from .framing import FramingConfig, Framer, FRAMING_KINDS, parse_hex, to_hex, unescape
 from .handshake import ERROR_CODES, ERROR_TEXT, Handshake, HandshakeConfig

@@ -18,7 +18,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TEST_FILES = ["tests/test_comm_blackbox.py", "tests/test_comm_framing.py",
               "tests/test_comm_handshake.py", "tests/test_comm_nodes.py",
-              "tests/test_comm_examples.py", "tests/test_comm.py", "tests/test_comm_plc.py"]
+              "tests/test_comm_examples.py", "tests/test_comm.py", "tests/test_comm_plc.py",
+              "tests/test_comm_ads.py"]
 
 AREAS = OrderedDict([
     ("framing", "报文分帧（半包、粘包、多帧、畸形、超限、超时）"),
@@ -32,6 +33,7 @@ AREAS = OrderedDict([
     ("modbusclient", "Modbus TCP 主站（对端：第三方 pymodbus 从站）"),
     ("mc", "三菱 MC 协议（字节级核对 + 模拟 PLC）"),
     ("s7", "西门子 S7（对端：第三方 snap7 服务器）"),
+    ("ads", "倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通）"),
     ("rules", "触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件"),
     ("template", "发送模板字段、格式与寄存器类型"),
     ("handshake", "检测握手（Ready/Busy/Done、请求编号、确认、忙时、超时、断线隔离）"),
@@ -48,6 +50,7 @@ AREAS = OrderedDict([
 #: 测试函数名 → 功能区。按顺序匹配，第一条命中的为准。
 NAME_RULES = [
     (r"^test_comm_(?P<area>[a-z0-9]+)_", None),          # 老命名：test_comm_<功能区>_<场景>
+    (r"^test_ads_", "ads"),
     (r"^test_framing_|^test_encoding_helpers", "framing"),
     (r"^test_parse_", "parse"),
     (r"^test_format_|^test_pack_unpack", "format"),
@@ -130,6 +133,8 @@ def main() -> int:
             lines.append(f"| {label} | — | ⚠️ 无用例 | | |")
     lines += ["", "## 说明", "",
               "- 串口用例依赖 Linux 伪终端，在 Windows 上跳过；西门子用例依赖 python-snap7，缺少时跳过。",
+              "- 倍福 ADS 的字节级核对同样用原始套接字扮演 PLC；功能用例的对端是项目自带的模拟 PLC，"
+              "**没有在真的倍福控制器上跑过**。与 pyads 的两条互通用例在没装 pyads 时跳过。",
               "- 三菱 MC 的字节级核对用原始套接字扮演 PLC，直接比对客户端发出的请求帧与手册示例，不依赖项目自带的模拟器。",
               "- Modbus 从站对单元号不符的请求按规范不应答，主站表现为超时。",
               "- 示例方案用例直接加载 `examples/solutions` 里的文件，所以它们同时验证了示例本身可用。",

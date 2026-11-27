@@ -10,11 +10,13 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
-                               QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
+                               QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+                               QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
+from ..comm.ads import ADS_DTYPE_LABELS, AdsPoint, guess_point_type
 from ..comm.framing import FRAMING_LABELS, LENGTH_SEMANTIC_LABELS
 from ..comm.handshake import (BUSY_POLICY_LABELS, DEDUP_LABELS, ERROR_TEXT, HandshakeConfig)
 from ..comm.manager import (ACTION_LABELS, DATA_MATCH_LABELS, DEVICE_KIND_LABELS, DEVICE_KINDS,
@@ -205,8 +207,19 @@ class DeviceDialog(_BaseDialog):
         port = cfg.get("port")
         if isinstance(port, int) and not 0 <= port <= 65535:
             return f"端口 {port} 不在 0…65535 范围内（0 表示由系统分配）。"
-        if self.kind.currentData() in ("tcp_client", "modbus_tcp_client", "mc", "s7") and not str(cfg.get("host", "")).strip():
+        if self.kind.currentData() in ("tcp_client", "modbus_tcp_client", "mc", "s7", "ads") and not str(cfg.get("host", "")).strip():
             return "目标地址不能为空。"
+        if self.kind.currentData() == "ads":
+            from ..comm.ads_client import parse_net_id
+            for key, label in (("net_id", "PLC 的 AMS Net ID"), ("local_net_id", "本机的 AMS Net ID")):
+                text = str(cfg.get(key, "") or "").strip()
+                if text:
+                    try:
+                        parse_net_id(text)
+                    except Exception as e:
+                        return f"{label}：{e}"
+            if cfg.get("auto_route") and not str(cfg.get("route_password", "")):
+                return "打开了「自动添加路由」，但没有填 PLC 密码。"
         cls = DEVICE_KINDS[self.kind.currentData()]
         if cls.byte_stream:
             from ..comm.framing import FramingConfig
@@ -333,6 +346,190 @@ class DataPointDialog(_BaseDialog):
                          encoding=self.encoding.text().strip() or "ascii",
                          variable=self.variable.currentText().strip(),
                          description=self.description.text(), enabled=self.enabled.isChecked())
+
+
+class SymbolPickerDialog(_BaseDialog):
+    """从 PLC 的符号表里挑一个变量。认不出类型的（结构体、功能块）也列出来，但选不了。"""
+
+    def __init__(self, parent, symbols: list) -> None:
+        super().__init__(parent, "从 PLC 选择变量", 720)
+        self._symbols = list(symbols)
+        self._shown: list = []
+        lay = QVBoxLayout(self.body)
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText(tr("按变量名、类型或注释筛选"))
+        self.filter.textChanged.connect(lambda _: self._fill())
+        lay.addWidget(self.filter)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels([tr(h) for h in ("变量名", "类型", "字节数", "注释")])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setMinimumHeight(360)
+        self.table.doubleClicked.connect(lambda _: self._try_accept())
+        lay.addWidget(self.table)
+        self.count = _hint("")
+        lay.addWidget(self.count)
+        lay.addWidget(_hint("灰色的是结构体、功能块这类不能整个读写的变量：请在变量名后面接着写成员，"
+                            "例如 MAIN.stResult.fWidth。"))
+        self._fill()
+
+    def _fill(self) -> None:
+        key = self.filter.text().strip().lower()
+        self._shown = [s for s in self._symbols
+                       if not key or key in f"{s.name} {s.type_name} {s.comment}".lower()]
+        self.table.setRowCount(len(self._shown))
+        for r, s in enumerate(self._shown):
+            usable = guess_point_type(s) is not None
+            for c, text in enumerate((s.name, s.type_name, str(s.size), s.comment)):
+                item = QTableWidgetItem(text)
+                if not usable:
+                    item.setForeground(Qt.gray)
+                self.table.setItem(r, c, item)
+        self.table.resizeColumnsToContents()
+        self.count.setText(f"共 {len(self._symbols)} 个变量，显示 {len(self._shown)} 个")
+
+    def selected(self):
+        row = self.table.currentRow()
+        return self._shown[row] if 0 <= row < len(self._shown) else None
+
+    def validate(self) -> str:
+        if self.selected() is None:
+            return "请先选中一个变量。"
+        return ""
+
+
+class AdsPointDialog(_BaseDialog):
+    """一个倍福 PLC 变量。地址就是变量名；连着 PLC 时可以直接从符号表里挑，类型自动带出来。"""
+
+    def __init__(self, parent=None, point: AdsPoint | None = None,
+                 used_names: list[str] | None = None, variables: list[str] | None = None,
+                 device=None) -> None:
+        super().__init__(parent, "数据点（倍福 ADS）", 600)
+        p = point or AdsPoint(name="point", symbol="MAIN.nValue")
+        self._used = [n for n in (used_names or []) if n != p.name]
+        self._device = device
+        form = QFormLayout(self.body)
+        self.name = QLineEdit(p.name)
+        self.symbol = QLineEdit(p.symbol)
+        self.symbol.setPlaceholderText("MAIN.bTrigger")
+        self.browse = QPushButton(tr("从 PLC 选择…"))
+        self.browse.clicked.connect(self._browse)
+        self.browse.setEnabled(device is not None)
+        sym_row = QHBoxLayout()
+        sym_row.addWidget(self.symbol, 1)
+        sym_row.addWidget(self.browse)
+        self.dtype = QComboBox()
+        for key, label in ADS_DTYPE_LABELS.items():
+            self.dtype.addItem(f"{label}  （{key}）", key)
+        self.dtype.setCurrentIndex(max(0, self.dtype.findData(p.dtype)))
+        self.count = QSpinBox(); self.count.setRange(1, 100000); self.count.setValue(int(p.count))
+        self.length = QSpinBox(); self.length.setRange(1, 65534); self.length.setValue(int(p.length))
+        self.span = _hint("")
+        self.direction = QComboBox()
+        for key, label in DIRECTION_LABELS.items():
+            self.direction.addItem(label, key)
+        self.direction.setCurrentIndex(max(0, self.direction.findData(p.direction)))
+        self.poll_ms = QSpinBox(); self.poll_ms.setRange(0, 600000); self.poll_ms.setValue(int(p.poll_ms))
+        self.scale = QDoubleSpinBox(); self.scale.setRange(-1e6, 1e6); self.scale.setDecimals(6)
+        self.scale.setValue(float(p.scale))
+        self.encoding = QLineEdit(p.encoding)
+        self.variable = QComboBox(); self.variable.setEditable(True)
+        self.variable.addItems([""] + list(variables or []))
+        self.variable.setCurrentText(p.variable)
+        self.description = QLineEdit(p.description)
+        self.enabled = QCheckBox(tr("启用")); self.enabled.setChecked(bool(p.enabled))
+
+        form.addRow(tr("名称"), self.name)
+        form.addRow(tr("PLC 变量名"), sym_row)
+        for label, w in [("数据类型", self.dtype), ("数量（数组长度）", self.count),
+                         ("字符串长度", self.length), ("PLC 里的声明", self.span),
+                         ("读写方向", self.direction), ("轮询周期（毫秒，0=不轮询）", self.poll_ms),
+                         ("缩放系数", self.scale), ("字符串编码", self.encoding),
+                         ("绑定全局变量", self.variable), ("说明", self.description),
+                         ("", self.enabled)]:
+            form.addRow(tr(label), w)
+        form.addRow(_hint("变量名照 PLC 程序里的写：程序里的变量是「程序名.变量名」（MAIN.bTrigger），"
+                          "全局变量是「变量表名.变量名」（GVL.nResult），结构体成员接着往下点"
+                          "（MAIN.stResult.fWidth），不分大小写。"))
+        form.addRow(_hint("要用来触发流程或做握手的变量，把轮询周期设成 10～50 毫秒；只写不读的结果变量"
+                          "轮询填 0。「数量」大于 1 就是数组，流程里用一个「写数据点」节点一次写完。"))
+        for w in (self.dtype, self.count, self.length):
+            sig = w.valueChanged if isinstance(w, QSpinBox) else w.currentIndexChanged
+            sig.connect(lambda *_: self._refresh())
+        self._refresh()
+
+    def _refresh(self) -> None:
+        dtype = self.dtype.currentData()
+        self.count.setEnabled(dtype != "string")
+        self.length.setEnabled(dtype == "string")
+        self.encoding.setEnabled(dtype == "string")
+        self.scale.setEnabled(dtype not in ("bool", "string"))
+        try:
+            self.span.setText(self.result().layout_hint())
+        except MapError as e:
+            self.span.setText(str(e))
+
+    def _browse(self) -> None:
+        """连一下 PLC，把符号表拉下来让用户挑；挑中的变量把类型、数量、长度一并带出来。"""
+        if self._device is None:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            symbols = self._device.list_symbols()
+            error = ""
+        except Exception as e:
+            symbols, error = [], str(e)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if error:
+            QMessageBox.warning(self, tr("从 PLC 选择变量"), f"读不到 PLC 的符号表：{error}")
+            return
+        if not symbols:
+            QMessageBox.information(self, tr("从 PLC 选择变量"), tr("PLC 的符号表是空的。"))
+            return
+        dlg = SymbolPickerDialog(self, symbols)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.apply_symbol(dlg.selected())
+
+    def apply_symbol(self, info) -> None:
+        """把从 PLC 查到的一个符号填进表单。"""
+        if info is None:
+            return
+        self.symbol.setText(info.name)
+        guess = guess_point_type(info)
+        if guess is not None:
+            dtype, count, length = guess
+            self.dtype.setCurrentIndex(max(0, self.dtype.findData(dtype)))
+            self.count.setValue(count)
+            if dtype == "string":
+                self.length.setValue(length)
+        if info.comment and not self.description.text().strip():
+            self.description.setText(info.comment.strip())
+        if self.name.text().strip() in ("", "point"):
+            self.name.setText(info.name.rsplit(".", 1)[-1])
+        self._refresh()
+
+    def validate(self) -> str:
+        if self.name.text().strip() in self._used:
+            return f"已经有一个数据点叫「{self.name.text().strip()}」了。"
+        try:
+            self.result()
+        except MapError as e:
+            return str(e)
+        return ""
+
+    def result(self) -> AdsPoint:
+        return AdsPoint(name=self.name.text().strip(), symbol=self.symbol.text().strip(),
+                        dtype=self.dtype.currentData(), count=self.count.value(),
+                        length=self.length.value(), direction=self.direction.currentData(),
+                        poll_ms=self.poll_ms.value(), scale=self.scale.value(),
+                        encoding=self.encoding.text().strip() or "ascii",
+                        variable=self.variable.currentText().strip(),
+                        description=self.description.text(), enabled=self.enabled.isChecked())
 
 
 # ------------------------------------------------------------------ 接收规则

@@ -16,7 +16,7 @@
 #define AppURL "https://github.com/Taning-by/cvflow"
 #define AppExe "CVFlow-GUI.exe"
 #ifndef AppVersion
-  #define AppVersion "1.0.4"
+  #define AppVersion "1.1.0"
 #endif
 #ifndef SrcDir
   #define SrcDir "..\dist\CVFlow"

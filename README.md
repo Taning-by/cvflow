@@ -28,7 +28,7 @@ CVFlow 是一个用 Python 全栈实现的工业视觉软件雏形，对标 Visi
 给产线机器用的是安装程序，不需要装 Python：
 
 ```powershell
-CVFlow-Setup-1.0.4-x64.exe          # 双击，下一步到底
+CVFlow-Setup-1.1.0-x64.exe          # 双击，下一步到底
 ```
 
 一个安装包，**GPU 推理支持是可勾选的组件**：主程序约 530 MB（装完就能用，推理跑 CPU），
@@ -36,7 +36,7 @@ CVFlow-Setup-1.0.4-x64.exe          # 双击，下一步到底
 没有 NVIDIA 显卡的机器不勾即可，软件照常用。装完可选立即跑一次自检，当场知道 CUDA 行不行。
 
 程序装在 `C:\Program Files\CVFlow`，方案/日志/存图在 `%ProgramData%\CVFlow`（可写）。
-静默安装：`CVFlow-Setup-1.0.4-x64.exe /SILENT /DIR="C:\CVFlow"`。
+静默安装：`CVFlow-Setup-1.1.0-x64.exe /SILENT /DIR="C:\CVFlow"`。
 
 自己打包：见 [packaging/README.md](packaging/README.md)（PyInstaller + Inno Setup，一条命令）。
 
@@ -269,6 +269,10 @@ cvflow cameras --gige     # 再加上网络相机的广播搜索（几秒）
 `request_id`、`ready`、`busy`、`done`…），之后触发规则和握手都从下拉框里选这些名字，不用再记地址。
 对话框里会显示**参考地址**（40001 那一套）和**字节序的实际字节示例**，拿对端读到的字节一比就知道选哪个。
 
+倍福 PLC（ADS）也是在 **数据点** 页建点，只是填的不是地址而是 **PLC 变量名**（`MAIN.bTrigger`、
+`GVL_Vision.nResult`）；PLC 连得上时可以点「从 PLC 选择…」直接从符号表里挑，类型自动带出来。
+PLC 那边要先加一条指向视觉电脑的路由，详见 [通信使用说明书](docs/comm-manual.md) 的场景五。
+
 流程里要主动收发时，节点库的「通信」分类里有 7 个节点；它们的**设备、数据点、规则参数都是下拉
 候选**（显示名字、存稳定 id），所以改设备名不会让流程失去引用，也不用手敲名称。
 
@@ -285,6 +289,7 @@ cvflow cameras --gige     # 再加上网络相机的广播搜索（几秒）
 | Modbus RTU 主站 | 串口，CRC 校验、帧长推导、请求串行化 | 可用（Linux 伪终端上与手工拼帧的从站互通验证），**没有真串口/真 PLC 验证** |
 | 三菱 MC（3E 二进制） | 主站 | 只在模拟器上验证过 |
 | 西门子 S7 | 主站（DB 块交换区） | 只在 snap7 服务器上验证过 |
+| 倍福 ADS（TwinCAT 2 / 3） | 主站，**按变量名读写**，自带实现，本机不用装 TwinCAT | 报文按协议逐字节核对，功能只在自带的模拟 PLC 上验证过，**没有真机验证** |
 
 还**没有**实现、因此不会出现在设备类型列表里的：Modbus RTU 从站、Modbus ASCII、
 罗克韦尔 EtherNet/IP、欧姆龙 FINS、OPC UA、PROFINET。普通 TCP 不会被标成任何工业协议。
@@ -332,7 +337,7 @@ Ready 反映**真实能力**（设备已连接 + 流程在运行 + 不忙 + 不�
 
 ### 调试
 
-「调试」页有：手动发送（文本或十六进制，可指定对端）、Modbus 手动读写与持续监视、
+「调试」页有：手动发送（文本或十六进制，可指定对端）、数据点手动读写与持续监视、
 收发日志（时间 / 方向 / 设备 / 对端 / 字节数 / 文本 / 十六进制 / 说明），可按方向与关键字筛选、
 暂停滚动、停止记录、导出 CSV。日志有容量上限，满了丢最旧的并显示丢弃条数。
 
@@ -354,6 +359,7 @@ Ready 反映**真实能力**（设备已连接 + 流程在运行 + 不忙 + 不�
 | **完整握手：TCP 请求—应答** | `cvflow serve examples/solutions/demo_tcp_handshake.json` | `python examples/sim_handshake.py tcp` |
 | **完整握手：cvflow 做 Modbus 主站** | `python examples/sim_handshake.py slave`（先起从站） | `cvflow serve examples/solutions/demo_modbus_master.json` |
 | **完整握手：cvflow 做 Modbus 从站** | `cvflow serve examples/solutions/demo_modbus_slave.json` | `python examples/sim_handshake.py master` |
+| **完整握手：cvflow 连倍福 PLC（ADS）** | `python examples/sim_handshake.py ads`（先起模拟 PLC） | `cvflow serve examples/solutions/demo_ads.json` |
 | 三菱 MC 协议 | `python examples/sim_plc.py mc` | `cvflow gui examples/solutions/demo_mc.json`，进入运行模式 |
 | 西门子 S7 | `python examples/sim_plc.py s7` | `cvflow gui examples/solutions/demo_s7.json`，进入运行模式 |
 
@@ -443,11 +449,11 @@ class MyDefectNet(Node):
 
 | 概念 | 说明 |
 |---|---|
-| **设备** | 一条通往外部一方的链路。有稳定的 **id**，改名不破坏流程与规则里的引用；可启用/禁用、复制、随方案保存；多设备同时运行，同一设备可被多条流程引用。连接由管理器统一持有，**节点不自己建连接**。类型：`tcp_client` `tcp_server` `udp` `serial` `modbus_tcp_client`(我们是主站) `modbus_tcp_server`(我们是从站) `modbus_rtu_client` `mc` `s7` |
+| **设备** | 一条通往外部一方的链路。有稳定的 **id**，改名不破坏流程与规则里的引用；可启用/禁用、复制、随方案保存；多设备同时运行，同一设备可被多条流程引用。连接由管理器统一持有，**节点不自己建连接**。类型：`tcp_client` `tcp_server` `udp` `serial` `modbus_tcp_client`(我们是主站) `modbus_tcp_server`(我们是从站) `modbus_rtu_client` `mc` `s7` `ads`(倍福，按变量名) |
 | **分帧** | `delimiter` / `fixed` / `length_prefix` / `raw`，另有单条上限、缓冲上限、不完整报文超时。每条连接一个独立分帧器 |
 | **解析规则** | 报文 → 命名字段：`delimited`(按分隔符下标) / `regex`(分组) / `json`(点号路径) / `fixed_fields`(定长切片) / `whole`。字段可声明类型、缩放、是否必填、默认值 |
 | **格式化规则** | 结果 → 报文：`text` / `json` / `binary`。字段绑定来源、小数位、缩放、宽度对齐、前后缀、结束符 |
-| **数据点** | 给 Modbus/MC/S7 的地址起名字：数据区、协议地址、类型、数量、方向、轮询周期、缩放、字节序与字序、绑定变量 |
+| **数据点** | 给 Modbus/MC/S7 的地址起名字：数据区、协议地址、类型、数量、方向、轮询周期、缩放、字节序与字序、绑定变量。倍福 ADS 的数据点填 PLC 变量名，没有数据区和字节序 |
 | **触发规则** | 报文：`any / startswith / equals / contains / regex`；数据点：`rising / falling / changed / equals / not_equals / greater / less / in_range`。动作三种：**触发流程**（整条跑一次）、**触发节点**（只跑指定「触发」节点那一路，忙时策略也只看这一路）、写入全局变量。两种触发都可带解析出来的参数与请求编号。忙时策略：拒绝 / 丢弃 / 有界排队 |
 | **发送规则** | 流程结束时按条件(always/ok/ng/error)发送。三种载荷可并存，顺序是：写数据点 → 写寄存器（裸地址，老方案）→ 发报文（格式化规则或文本模板）。目标可选**回复请求来源** / 设备默认 / 广播 |
 | **检测握手** | 把设备与流程绑成闭环：Ready/Busy/Done/OK-NG/ErrorCode/请求编号/完成编号/确认位，见上面的「PLC 联动」 |
@@ -508,7 +514,7 @@ python tools/comm_test_report.py
 
 ## 支持与限制
 
-**已支持**：TCP（客户端/服务端）、UDP、Modbus TCP（主从）、Modbus RTU 主站、三菱 MC、西门子 S7；
+**已支持**：TCP（客户端/服务端）、UDP、Modbus TCP（主从）、Modbus RTU 主站、三菱 MC、西门子 S7、倍福 ADS；
 内置节点覆盖 OpenCV 基础算子（Blob、轮廓、模板匹配、卡尺等）和 ONNX 推理（分类/检测）。
 
 **未支持**：Modbus RTU 从站、Modbus ASCII、OPC UA、PROFINET；

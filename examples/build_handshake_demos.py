@@ -7,8 +7,9 @@
 | ``demo_tcp_handshake.json``  | cvflow 做 TCP 服务端 | 上位机 / 机器人 | ``sim_handshake.py tcp`` |
 | ``demo_modbus_master.json``  | cvflow 做 Modbus 主站 | 模拟 PLC（从站） | ``sim_handshake.py slave`` |
 | ``demo_modbus_slave.json``   | cvflow 做 Modbus 从站 | 模拟 PLC（主站） | ``sim_handshake.py master`` |
+| ``demo_ads.json``            | cvflow 连倍福 PLC（ADS） | 模拟倍福 PLC | ``sim_handshake.py ads`` |
 
-三个方案用的是**同一条视觉流程**：取图 → 灰度 → 阈值 → 开运算 → 数孔 + 两把卡尺测宽与偏转角
+四个方案用的是**同一条视觉流程**：取图 → 灰度 → 阈值 → 开运算 → 数孔 + 两把卡尺测宽与偏转角
 + 圆查找定位，发布 ``holes`` ``x`` ``y`` ``angle`` ``width`` 五个结果。
 后两个方案的**寄存器映射完全一样**，区别只在谁是主站——换角色不用改流程，也不用改映射。
 
@@ -176,6 +177,36 @@ def register_map(direction_rw: str = "read_write") -> list[dict]:
     ]
 
 
+def ads_map(prefix: str = "GVL_Vision") -> list[dict]:
+    """倍福 PLC 上的同一套信号：不是寄存器地址，而是全局变量表 ``GVL_Vision`` 里的变量名。
+
+    PLC 里照这张表声明就行（BOOL / INT / DINT / REAL / UINT），数据点的名字和 Modbus 那两个
+    示例一模一样，所以触发规则、发送规则和检测握手的配置一个字都不用改。
+    """
+    poll = 20
+    rows = [
+        ("trigger", "bTrigger", "bool", "read_write", poll, "PLC 置 TRUE 触发一次检测"),
+        ("request_id", "nRequestId", "int32", "read_write", poll, "本次请求编号，由 PLC 写入"),
+        ("ready", "bReady", "bool", "write", 0, "TRUE=可以接受新任务"),
+        ("busy", "bBusy", "bool", "write", 0, "TRUE=正在执行"),
+        ("done", "bDone", "bool", "write", 0, "TRUE=结果已写完，可以读了"),
+        ("result", "nResult", "int16", "write", 0, "1=OK，2=NG"),
+        ("error_code", "nErrorCode", "int16", "write", 0,
+         "0 正常；1 忙 2 参数错 3 流程异常 4 超时 5 未运行 6 重复"),
+        ("done_id", "nDoneId", "int32", "write", 0, "本次完成对应的请求编号"),
+        ("ack", "bAck", "bool", "read_write", poll, "PLC 置 TRUE 表示已取走结果"),
+        ("holes", "nHoles", "int16", "write", 0, "孔数"),
+        ("x", "fX", "float32", "write", 0, "定位 X（像素）"),
+        ("y", "fY", "float32", "write", 0, "定位 Y（像素）"),
+        ("angle", "fAngle", "float32", "write", 0, "偏转角（度）"),
+        ("width", "fWidth", "float32", "write", 0, "宽度（像素）"),
+        ("heartbeat", "nHeartbeat", "uint16", "read_write", 0, "视觉在线心跳，每秒自增"),
+    ]
+    return [{"name": name, "symbol": f"{prefix}.{var}", "dtype": dtype, "direction": direction,
+             "poll_ms": poll_ms, "description": desc}
+            for name, var, dtype, direction, poll_ms, desc in rows]
+
+
 RESULT_POINTS = [{"point": "holes", "source": "out.holes"},
                  {"point": "x", "source": "out.x"},
                  {"point": "y", "source": "out.y"},
@@ -254,12 +285,34 @@ VARIANTS = {
                         "template": "", "points": RESULT_POINTS, "enabled": True}],
         "handshakes": [dict(REGISTER_HANDSHAKE, device="PLC")],
     },
+    "demo_ads": {
+        "devices": [{
+            "name": "PLC", "kind": "ads",
+            "config": {"host": "127.0.0.1", "port": 48898, "net_id": "", "ams_port": 851,
+                       "local_net_id": "", "sum_read": True, "check_types": True,
+                       "auto_route": False, "heartbeat_point": "heartbeat",
+                       "auto_connect": True, "connect_timeout_s": 3.0, "request_timeout_s": 1.0,
+                       "auto_reconnect": True, "reconnect_s": 2.0, "heartbeat_s": 1.0},
+            "points": ads_map(),
+        }],
+        "receive_rules": [{
+            "name": "触发检测", "device": "PLC", "source": "datapoint", "match": "rising",
+            "point": "trigger", "action": "trigger_flow", "flow": "main",
+            "request_field": "request_id", "busy_policy": "reject", "max_queue": 1, "enabled": True,
+        }],
+        "send_rules": [{"name": "回传结果", "device": "PLC", "flow": "main", "when": "always",
+                        "template": "", "points": RESULT_POINTS, "enabled": True}],
+        "handshakes": [dict(REGISTER_HANDSHAKE, device="PLC")],
+    },
 }
 
 
-def main() -> None:
+def main(only: list[str] | None = None) -> None:
+    """生成示例方案。命令行给了名字就只生成那几个（``build_handshake_demos.py demo_ads``）。"""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     for name, comm in VARIANTS.items():
+        if only and name not in only:
+            continue
         sol = Solution(name)
         sol.add_flow(build_main())
         sol.variables.define("product", "PART-A", "string", "当前产品型号")
@@ -271,4 +324,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

@@ -52,6 +52,11 @@ def registers_to_value(regs: list[int], kind: str) -> Any:
 class _PointHost:
     """给设备加上数据点表：命名读写、类型与字节序换算、绑定全局变量、断线失效。"""
 
+    #: 这台设备的数据点是哪一种。Modbus 按数据区 + 地址，ADS 按 PLC 变量名（见 ``ads.AdsPoint``）；
+    #: 界面按 ``point_kind`` 选编辑对话框。
+    point_class: type = DataPoint
+    point_kind = "modbus"
+
     def __init__(self) -> None:
         self.points = DataPointTable()
         self.values: dict[str, PointValue] = {}
@@ -66,7 +71,7 @@ class _PointHost:
         table = DataPointTable()
         for d in items or []:
             try:
-                table.add(DataPoint.from_dict(d))
+                table.add(self.point_class.from_dict(d))
             except (MapError, TypeError) as e:
                 errors.append(str(e))
         with self._point_lock:

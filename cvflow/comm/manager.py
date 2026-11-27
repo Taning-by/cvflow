@@ -41,6 +41,7 @@ from ..core.events import EventBus
 from ..core.node import TRIGGER_PORT
 from ..core.runtime import FlowRunner, Trigger, TriggerSource
 from ..core.variables import GlobalVariables
+from .ads import AdsDevice
 from .base import CommDevice, CommError, Peer
 from .framing import to_hex
 from .handshake import (ACCEPTED, BUSY_POLICIES, ERROR_CODES, ERROR_TEXT, Handshake,
@@ -59,7 +60,7 @@ log = logging.getLogger("cvflow.comm")
 DEVICE_KINDS: dict[str, type[CommDevice]] = {
     cls.kind: cls for cls in (TcpClientDevice, TcpServerDevice, UdpDevice, SerialDevice,
                               ModbusTcpClientDevice, ModbusTcpServerDevice, ModbusRtuClientDevice,
-                              McDevice, S7Device)
+                              McDevice, S7Device, AdsDevice)
 }
 
 DEVICE_KIND_LABELS = {
@@ -68,6 +69,7 @@ DEVICE_KIND_LABELS = {
     "modbus_tcp_server": "Modbus TCP 从站（对端读写本机）",
     "modbus_rtu_client": "Modbus RTU 主站（串口）",
     "mc": "三菱 MC 协议（3E 二进制）", "s7": "西门子 S7（snap7）",
+    "ads": "倍福 ADS（TwinCAT，按变量名读写）",
 }
 
 #: 协议的实现状态。界面按这个分组显示，**未实现的角色不显示为可用**。
@@ -75,7 +77,7 @@ DEVICE_STATUS = {
     "tcp_client": "ready", "tcp_server": "ready", "udp": "ready", "serial": "ready",
     "modbus_tcp_client": "ready", "modbus_tcp_server": "ready",
     "modbus_rtu_client": "ready",
-    "mc": "untested", "s7": "untested",
+    "mc": "untested", "s7": "untested", "ads": "untested",
 }
 DEVICE_STATUS_LABELS = {"ready": "", "untested": "（未经真机验证）"}
 
@@ -277,7 +279,7 @@ def format_template(template: str, result: RunResult | None = None,
 
 
 def _address(value):
-    """寄存器地址：数字（Modbus/S7 偏移）或字符串（MC 的 D100 / M20）。"""
+    """寄存器地址：数字（Modbus/S7 偏移）或字符串（MC 的 D100 / M20、ADS 的变量名）。"""
     text = str(value).strip()
     if text.lstrip("-").isdigit():
         return int(text)

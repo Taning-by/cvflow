@@ -80,7 +80,8 @@ hidden = [
     "cvflow.operators.dl", "cvflow.operators.logic", "cvflow.operators.output",
     "cvflow.camera.folder", "cvflow.camera.opencv_cam", "cvflow.camera.manager",
     "cvflow.comm.tcp", "cvflow.comm.serial_port", "cvflow.comm.modbus",
-    "cvflow.comm.mc", "cvflow.comm.s7", "cvflow.comm.manager",
+    "cvflow.comm.mc", "cvflow.comm.s7", "cvflow.comm.ads", "cvflow.comm.ads_client",
+    "cvflow.comm.manager",
     "onnxruntime", "onnxruntime.capi._pybind_state",
 ]
 

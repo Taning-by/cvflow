@@ -22,8 +22,8 @@ from ..comm.manager import (ACTION_LABELS, DATA_MATCH_LABELS, LOG_DIRECTIONS, RU
                             CommManager, ReceiveRule, SendRule)
 from ..comm.modbus import _PointHost
 from ..comm.modbus_map import AREA_INFO, DIRECTION_LABELS, MapError, flatten_numbers
-from .comm_dialogs import (DataPointDialog, DeviceDialog, FormatRuleDialog, HandshakeDialog,
-                           ParseRuleDialog, ReceiveRuleDialog, SendRuleDialog)
+from .comm_dialogs import (AdsPointDialog, DataPointDialog, DeviceDialog, FormatRuleDialog,
+                           HandshakeDialog, ParseRuleDialog, ReceiveRuleDialog, SendRuleDialog)
 from .i18n import tr
 from .theme import C, mono_font
 
@@ -262,7 +262,7 @@ class CommPanel(QWidget):
         lay.addLayout(top)
         bar, _ = _bar(("添加", self._add_point), ("编辑", self._edit_point),
                       ("删除", self._remove_point), ("读取一次", self._read_point))
-        self.point_table = _table(["名称", "数据区", "协议地址", "参考地址", "类型", "方向",
+        self.point_table = _table(["名称", "数据区", "地址 / 变量名", "参考地址", "类型", "方向",
                                    "轮询(ms)", "字节序", "绑定变量", "当前值"])
         self.point_table.doubleClicked.connect(lambda _: self._edit_point())
         lay.addLayout(bar)
@@ -280,14 +280,21 @@ class CommPanel(QWidget):
         if host is None or row < 0:
             return None, None
         item = self.point_table.item(row, 0)
-        return host, (host.points.get(item.text()) if item else None)
+        return host, (host.points.get(item.data(Qt.UserRole) or item.text()) if item else None)
+
+    def _point_dialog(self, host, point):
+        """按设备的数据点种类选对话框：Modbus 填数据区和地址，倍福 ADS 填 PLC 变量名。"""
+        names, variables = host.points.names(), self.mgr.variables.names()
+        if getattr(host, "point_kind", "modbus") == "ads":
+            return AdsPointDialog(self, point, names, variables, device=host)
+        return DataPointDialog(self, point, names, variables)
 
     def _add_point(self) -> None:
         host = self._point_host()
         if host is None:
-            QMessageBox.information(self, tr("数据点"), tr("请先选择一台支持数据点的设备（Modbus / MC / S7）。"))
+            QMessageBox.information(self, tr("数据点"), tr("请先选择一台支持数据点的设备（Modbus 或倍福 ADS）。"))
             return
-        dlg = DataPointDialog(self, None, host.points.names(), self.mgr.variables.names())
+        dlg = self._point_dialog(host, None)
         if dlg.exec() == QDialog.Accepted:
             try:
                 host.points.add(dlg.result())
@@ -300,7 +307,7 @@ class CommPanel(QWidget):
         host, point = self._selected_point()
         if host is None or point is None:
             return
-        dlg = DataPointDialog(self, point, host.points.names(), self.mgr.variables.names())
+        dlg = self._point_dialog(host, point)
         if dlg.exec() == QDialog.Accepted:
             try:
                 host.points.replace(host.points.points.index(point), dlg.result())
@@ -574,7 +581,7 @@ class CommPanel(QWidget):
         lay.addWidget(send_box)
 
         # Modbus 手动读写与轮询监视
-        mb_box = QGroupBox(tr("Modbus 手动读写 / 轮询监视"))
+        mb_box = QGroupBox(tr("数据点手动读写 / 轮询监视"))
         ml = QHBoxLayout(mb_box)
         self.mb_dev = QComboBox()
         self.mb_dev.currentIndexChanged.connect(lambda _: self._sync_mb_points())
@@ -888,13 +895,16 @@ class CommPanel(QWidget):
             else:
                 value = str(pv.value)
             cells = [p.name + ("" if p.enabled else tr("（已禁用）")),
-                     AREA_INFO[p.area]["label"], str(p.address), str(p.reference),
+                     getattr(p, "area_label", "") or AREA_INFO[p.area]["label"],
+                     str(p.address), str(p.reference),
                      p.dtype + (f"×{p.count}" if p.count > 1 else "")
                      + (f"[{p.length}]" if p.dtype == "string" else ""),
                      DIRECTION_LABELS[p.direction], str(p.poll_ms or ""), p.layout,
                      p.variable, value]
             for c, text in enumerate(cells):
                 item = QTableWidgetItem(text)
+                if c == 0:
+                    item.setData(Qt.UserRole, p.name)     # 显示的名字可能带"（已禁用）"
                 if c == 7:
                     item.setToolTip(p.layout_hint())
                 if c == 9 and pv is not None and (pv.stale or not pv.valid):

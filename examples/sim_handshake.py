@@ -3,12 +3,14 @@
     python examples/sim_handshake.py tcp      [--host 127.0.0.1 --port 6000]
     python examples/sim_handshake.py slave    [--port 5020]
     python examples/sim_handshake.py master   [--host 127.0.0.1 --port 5020]
+    python examples/sim_handshake.py ads      [--port 48898]
 
 | 模式 | 它扮演谁 | 配套方案 | 启动顺序 |
 |---|---|---|---|
 | ``tcp``    | 上位机 / 机器人（TCP 客户端） | ``demo_tcp_handshake.json`` | 先开 cvflow 进运行模式，再跑脚本 |
 | ``slave``  | PLC（Modbus **从站**）        | ``demo_modbus_master.json`` | **先跑脚本**，再开 cvflow |
 | ``master`` | PLC（Modbus **主站**）        | ``demo_modbus_slave.json``  | 先开 cvflow 进运行模式，再跑脚本 |
+| ``ads``    | 倍福 PLC（ADS 服务端）         | ``demo_ads.json``           | **先跑脚本**，再开 cvflow |
 
 ``tcp`` 模式默认把异常分支也走一遍：正常请求、参数错误、忙时请求、重复编号、两个客户端
 各自请求（验证结果回到正确的那一个）。
@@ -280,6 +282,83 @@ def run_master(a) -> int:
     return 0
 
 
+# =================================================================== 倍福 ADS（给 demo_ads）
+#: 模拟 PLC 里的全局变量表（与 build_handshake_demos.ads_map 一致）：变量名 → 类型
+ADS_VARIABLES = {"bTrigger": "bool", "nRequestId": "int32", "bReady": "bool", "bBusy": "bool",
+                 "bDone": "bool", "nResult": "int16", "nErrorCode": "int16", "nDoneId": "int32",
+                 "bAck": "bool", "nHoles": "int16", "fX": "float32", "fY": "float32",
+                 "fAngle": "float32", "fWidth": "float32", "nHeartbeat": "uint16"}
+
+
+def make_ads_plc(host: str = "127.0.0.1", port: int = 48898, prefix: str = "GVL_Vision"):
+    """起一个模拟的倍福 PLC，里面声明好示例用的那张全局变量表。"""
+    from cvflow.comm.ads import AdsSimulatorServer
+    plc = AdsSimulatorServer(host, port, net_id="127.0.0.1.1.1" if host in ("0.0.0.0", "") else
+                             f"{host}.1.1")
+    for var, dtype in ADS_VARIABLES.items():
+        plc.add_symbol(f"{prefix}.{var}", dtype, 0)
+    return plc.start()
+
+
+def run_ads(a) -> int:
+    """扮演倍福 PLC：cvflow 用 ADS 连过来，按变量名轮询我的触发位。"""
+    plc = make_ads_plc(a.host, a.port)
+    g = "GVL_Vision."
+    print(f"模拟倍福 PLC 已监听 {a.host}:{plc.bound_port}，AMS Net ID {plc.net_id}，ADS 端口 851")
+    print("请打开 demo_ads.json 并进入运行模式（cvflow 会主动连过来）\n")
+    rid = a.start_id
+    try:
+        while True:
+            if not plc.get(g + "bReady"):
+                time.sleep(0.05)
+                continue
+            # 下发一次任务：先写编号，再置触发位
+            plc.set(g + "nRequestId", rid)
+            plc.set(g + "bTrigger", True)
+            t0 = time.perf_counter()
+            print(f"→ 请求 {rid}：bTrigger := TRUE，nRequestId := {rid}")
+            busy_seen = False
+            while time.perf_counter() - t0 < 6.0:
+                busy_seen = busy_seen or bool(plc.get(g + "bBusy"))
+                if plc.get(g + "bDone"):
+                    break
+                time.sleep(0.01)
+            err = plc.get(g + "nErrorCode")
+            if not plc.get(g + "bDone"):
+                print(f"  ✗ 6 秒内没有看到 bDone=TRUE（错误码 {err} {ERROR_TEXT.get(err, '')}）")
+            else:
+                done_id, result = plc.get(g + "nDoneId"), plc.get(g + "nResult")
+                print(f"  ← bDone=TRUE  完成编号={done_id}"
+                      f"{'（与请求编号一致 ✓）' if done_id == rid else '（与请求编号不一致 ✗）'}"
+                      f"  判定={'OK' if result == 1 else 'NG' if result == 2 else result}"
+                      f"  错误码={err}（{ERROR_TEXT.get(err, '?')}）")
+                print(f"     孔数={plc.get(g + 'nHoles')}  x={plc.get(g + 'fX'):.3f}"
+                      f"  y={plc.get(g + 'fY'):.3f}  角度={plc.get(g + 'fAngle'):.3f}"
+                      f"  宽度={plc.get(g + 'fWidth'):.2f}")
+                print(f"     忙标志出现过：{'是 ✓' if busy_seen else '否（流程太快，一个轮询周期内就跑完了）'}"
+                      f"  心跳={plc.get(g + 'nHeartbeat')}"
+                      f"  耗时 {(time.perf_counter() - t0) * 1000:.0f} ms")
+            plc.set(g + "bTrigger", False)      # 触发位复位，为下一次上升沿做准备
+            plc.set(g + "bAck", True)           # 确认取走结果
+            t1 = time.perf_counter()
+            while time.perf_counter() - t1 < 3.0:
+                if not plc.get(g + "bDone") and plc.get(g + "bReady"):
+                    print("  ← 确认后 bDone 已复位，bReady=TRUE（可以接受下一次任务）")
+                    break
+                time.sleep(0.01)
+            else:
+                print(f"  ✗ 确认后没有回到就绪：bDone={plc.get(g + 'bDone')}"
+                      f" bReady={plc.get(g + 'bReady')}")
+            plc.set(g + "bAck", False)
+            rid += 1
+            time.sleep(a.interval)
+    except KeyboardInterrupt:
+        print("\n已停止")
+    finally:
+        plc.stop()
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -307,6 +386,13 @@ def main(argv=None) -> int:
     m.add_argument("--interval", type=float, default=1.0)
     m.add_argument("--start-id", type=int, default=3001)
     m.set_defaults(fn=run_master)
+
+    d = sub.add_parser("ads", help="扮演倍福 PLC（ADS 服务端，demo_ads）")
+    d.add_argument("--host", default="127.0.0.1")
+    d.add_argument("--port", type=int, default=48898)
+    d.add_argument("--interval", type=float, default=1.0)
+    d.add_argument("--start-id", type=int, default=4001)
+    d.set_defaults(fn=run_ads)
 
     args = p.parse_args(argv)
     return args.fn(args)

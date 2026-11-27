@@ -1,10 +1,10 @@
 # 通信功能黑盒测试报告
 
-生成时间：2026-10-16 00:11　环境：Python 3.10.12, pymodbus 3.15.0, python-snap7 3.2.0, Linux 5.15.0-117-generic
+生成时间：2026-11-27 06:59　环境：Python 3.10.12, pymodbus 3.15.0, python-snap7 3.2.0, Linux 5.15.0-117-generic
 
 测试方式：把通信层当作整体，只从对端观察。对端使用真实 TCP/UDP 套接字、Linux 伪终端串口、第三方的 pymodbus 主站/从站与 snap7 服务器，以及按协议手册手工拼出的报文（三菱 MC 3E 帧、Modbus 异常响应）做字节级核对；观察点是事件总线上的事件、被触发的流程与统计、写回到对端的数据、持久化文件，以及无界面生产模式的子进程。分帧与字节序这类纯逻辑按**实际字节**核对，不只看往返一致（往返一致掩盖得了字节序写错）。
 
-**合计 147 个用例：通过 147，失败 0，跳过 0。**
+**合计 169 个用例：通过 167，失败 0，跳过 2。**
 
 | 功能区 | 场景 | 结果 | 耗时(s) | 说明 |
 |---|---|---|---|---|
@@ -71,12 +71,34 @@
 | 三菱 MC 协议（字节级核对 + 模拟 PLC） | end code error is reported | ✅ 通过 | 0.0 |  |
 | 三菱 MC 协议（字节级核对 + 模拟 PLC） | simulator end to end | ✅ 通过 | 0.5 |  |
 | 西门子 S7（对端：第三方 snap7 服务器） | third party server roundtrip and trigger | ✅ 通过 | 0.1 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads net id parsing | ✅ 通过 | 0.0 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads frame bytes match specification | ✅ 通过 | 0.0 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads client requests byte exact and ignores stale replies | ✅ 通过 | 0.0 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads sum read request and per item errors | ✅ 通过 | 0.0 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads symbol entry parsing | ✅ 通过 | 0.0 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads udp packets byte exact | ✅ 通过 | 0.0 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads value encoding is little endian | ✅ 通过 | 0.0 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads point validation and scaling | ✅ 通过 | 0.0 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads type check against plc symbol | ✅ 通过 | 0.0 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads connection test reports device state and first point | ✅ 通过 | 0.3 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads connection test failures say why | ✅ 通过 | 0.3 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads missing route is explained and auto route fixes it | ✅ 通过 | 0.3 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads read write by symbol name | ✅ 通过 | 0.3 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads wrong type is refused not misread | ✅ 通过 | 0.3 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads polling fires point changes in one snapshot | ✅ 通过 | 0.3 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads falls back when plc has no sum or symbol info | ✅ 通过 | 0.3 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads recovers from stale handles and reconnects | ✅ 通过 | 0.6 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads heartbeat point increments and wraps | ✅ 通过 | 0.3 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads trigger runs flow and writes results | ✅ 通过 | 0.6 |  |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads interoperates with pyads test server | ⚠️ 跳过 | 0.0 | could not import 'pyads': No module named 'pyads' |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads udp packets match pyads | ⚠️ 跳过 | 0.0 | could not import 'pyads.pyads_ex': No module named 'pyads' |
+| 倍福 ADS（字节级核对 + 模拟 PLC；装了 pyads 时加测与它的互通） | ads example solution full handshake cycle | ✅ 通过 | 0.6 |  |
 | 触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件 | text match kinds[startswith-TRIG-TRIGGER\n-1] | ✅ 通过 | 1.0 |  |
 | 触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件 | text match kinds[startswith-TRIG-XTRIG\n-0] | ✅ 通过 | 0.5 |  |
 | 触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件 | text match kinds[equals-GO-GO\n-1] | ✅ 通过 | 1.0 |  |
 | 触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件 | text match kinds[equals-GO-GO1\n-0] | ✅ 通过 | 0.5 |  |
 | 触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件 | text match kinds[contains-AB-xxABxx\n-1] | ✅ 通过 | 1.0 |  |
-| 触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件 | text match kinds[regex-^T\\d{2}$-T42\n-1] | ✅ 通过 | 0.5 |  |
+| 触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件 | text match kinds[regex-^T\\d{2}$-T42\n-1] | ✅ 通过 | 1.0 |  |
 | 触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件 | text match kinds[regex-^T\\d{2}$-T4\n-0] | ✅ 通过 | 0.5 |  |
 | 触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件 | text match kinds[any--whatever\n-1] | ✅ 通过 | 1.0 |  |
 | 触发规则（文本匹配、数据点条件、设备过滤、流程状态）与发送条件 | text match kinds[regex-(-x\n-0] | ✅ 通过 | 0.5 |  |
@@ -159,6 +181,7 @@
 ## 说明
 
 - 串口用例依赖 Linux 伪终端，在 Windows 上跳过；西门子用例依赖 python-snap7，缺少时跳过。
+- 倍福 ADS 的字节级核对同样用原始套接字扮演 PLC；功能用例的对端是项目自带的模拟 PLC，**没有在真的倍福控制器上跑过**。与 pyads 的两条互通用例在没装 pyads 时跳过。
 - 三菱 MC 的字节级核对用原始套接字扮演 PLC，直接比对客户端发出的请求帧与手册示例，不依赖项目自带的模拟器。
 - Modbus 从站对单元号不符的请求按规范不应答，主站表现为超时。
 - 示例方案用例直接加载 `examples/solutions` 里的文件，所以它们同时验证了示例本身可用。

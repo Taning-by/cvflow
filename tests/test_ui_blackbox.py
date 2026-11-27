@@ -1825,3 +1825,120 @@ def test_ui_dl_node_shows_arrival_and_weight_group(win, app, tmp_path):
     assert param_widget(panel, "权重共享组") is not None
     with pytest.raises(LookupError):
         param_widget(panel, "超时（秒）")
+
+
+def test_ui_comm_ads_device_points_and_symbol_picker(win, modal, monkeypatch, app):
+    """倍福 ADS：建设备、从 PLC 的符号表里挑变量建数据点（类型自动带出来）、测试连接、手动读写。"""
+    from cvflow.comm.ads import AdsSimulatorServer
+    from cvflow.ui import comm_dialogs as cd
+    from PySide6.QtWidgets import QMessageBox, QTabWidget
+    sim = AdsSimulatorServer()
+    sim.add_symbol("MAIN.bTrigger", "bool", False, comment="触发")
+    sim.add_symbol("GVL.aTraj", "float32", [0.0] * 4, count=4, comment="轨迹")
+    sim.add_symbol("GVL.fWidth", "float64", 1.5)
+    sim.start()
+    panel = win.comm_panel
+    win.bottom_tabs.setCurrentWidget(panel); pump(app)
+    tabs = panel.findChild(QTabWidget)
+    try:
+        def add_ads(self):
+            self.name.setText("beckhoff"); self.kind.setCurrentIndex(self.kind.findData("ads"))
+            assert "未经真机验证" in self.kind.currentText()
+            self._fields["host"].setText("127.0.0.1"); self._fields["port"].setValue(sim.bound_port)
+            self._fields["net_id"].setText("1.2.3")
+            assert "AMS Net ID" in self.validate()          # Net ID 写得不对：当场指出来
+            self._fields["net_id"].setText("")
+            self._fields["auto_route"].setChecked(True)
+            assert "没有填 PLC 密码" in self.validate()
+            self._fields["auto_route"].setChecked(False)
+            assert self.validate() == ""
+            return QDialog.Accepted
+        monkeypatch.setattr(cd.DeviceDialog, "exec", add_ads)
+        tabs.setCurrentWidget(panel.dev_table.parent()); pump(app)
+        button(panel.dev_table.parent(), "添加").click(); pump(app)
+        dev = win.comm.devices["beckhoff"]
+        assert dev.kind == "ads"
+
+        tabs.setCurrentWidget(panel.point_table.parent()); pump(app)
+        panel.point_device.setCurrentIndex(panel.point_device.findData(dev.id)); pump(app)
+
+        def pick(self):
+            assert self.table.rowCount() == 3 and "共 3 个变量" in self.count.text()
+            self.filter.setText("traj")
+            assert self.table.rowCount() == 1 and self.table.item(0, 1).text() == "ARRAY [0..3] OF REAL"
+            assert "请先选中" in self.validate()
+            self.table.selectRow(0)
+            return QDialog.Accepted
+        monkeypatch.setattr(cd.SymbolPickerDialog, "exec", pick)
+
+        def add_point(self):
+            assert isinstance(self, cd.AdsPointDialog) and self.browse.isEnabled()
+            self.symbol.setText("")
+            assert "没有填 PLC 变量名" in self.validate()
+            self.browse.click()                             # 从 PLC 选择…
+            assert self.symbol.text() == "GVL.aTraj" and self.name.text() == "aTraj"
+            assert self.dtype.currentData() == "float32" and self.count.value() == 4
+            assert self.description.text() == "轨迹"
+            assert "ARRAY[0..3] OF REAL" in self.span.text() and "16 字节" in self.span.text()
+            self.name.setText("traj")
+            self.direction.setCurrentIndex(self.direction.findData("read_write"))
+            self.dtype.setCurrentIndex(self.dtype.findData("string"))
+            assert not self.count.isEnabled() and self.length.isEnabled()
+            self.dtype.setCurrentIndex(self.dtype.findData("float32"))
+            self.count.setValue(4)
+            return QDialog.Accepted
+        monkeypatch.setattr(cd.AdsPointDialog, "exec", add_point)
+        button(panel.point_table.parent(), "添加").click(); pump(app)
+        assert panel.point_table.rowCount() == 1
+        assert panel.point_table.item(0, 1).text() == "PLC 变量"
+        assert panel.point_table.item(0, 2).text() == "GVL.aTraj"
+        assert panel.point_table.item(0, 4).text() == "float32×4"
+        assert "ARRAY[0..3] OF REAL" in panel.point_table.item(0, 7).toolTip()
+        assert dev.point("traj").symbol == "GVL.aTraj"
+
+        # 重名被拒；没有设备可连时「从 PLC 选择」是灰的
+        dlg = cd.AdsPointDialog(panel, None, ["traj"], [])
+        dlg.name.setText("traj")
+        assert "已经有一个数据点" in dlg.validate() and not dlg.browse.isEnabled()
+        # PLC 连不上时给出原因，不崩
+        warned = []
+        monkeypatch.setattr(cd.QMessageBox, "warning", staticmethod(lambda *a, **k: warned.append(a[2])))
+        from cvflow.comm.ads import AdsDevice
+        dead = AdsDevice("dead", {"host": "127.0.0.1", "port": 1, "connect_timeout_s": 0.3})
+        cd.AdsPointDialog(panel, None, [], [], device=dead).browse.click()
+        assert warned and "读不到 PLC 的符号表" in warned[0]
+
+        # 「读取一次」与设备页的「测试连接」
+        panel.point_table.selectRow(0)
+        button(panel.point_table.parent(), "读取一次").click(); pump(app)
+        assert any("traj = [0.0, 0.0, 0.0, 0.0]" in t for t in modal.texts("information"))
+        tabs.setCurrentWidget(panel.dev_table.parent()); pump(app)
+        panel.dev_table.selectRow(panel.dev_table.rowCount() - 1)
+        button(panel.dev_table.parent(), "测试连接").click(); pump(app)
+        assert any("CVFlow Sim 3.1.4024" in t and "traj（GVL.aTraj）" in t for t in modal.texts("information"))
+
+        # 调试区手动读写：数组填一串数
+        dev.connect(); pump(app, 300)
+        assert dev.connected
+        tabs.setCurrentWidget(panel.log_table.parent()); pump(app)
+        panel.mb_dev.setCurrentIndex(panel.mb_dev.findData(dev.id)); pump(app)
+        panel.mb_point.setCurrentText("traj")
+        panel.mb_value.setText("1.5, 2.5, 3.5, 4.5")
+        button(panel.log_table.parent(), "写入").click(); pump(app)
+        assert "4 个值" in panel.mb_result.text()
+        assert sim.get("GVL.aTraj") == [1.5, 2.5, 3.5, 4.5]
+        button(panel.log_table.parent(), "读取").click(); pump(app)
+        assert "1.5" in panel.mb_result.text()
+        panel.mb_value.setText("1.5")
+        button(panel.log_table.parent(), "写入").click(); pump(app)
+        assert "要写 4 个" in panel.mb_result.text()
+        # 设备表上能看到 PLC 的运行状态
+        pump(app, 400)
+        row = panel.dev_table.rowCount() - 1
+        assert "运行" in " ".join(panel.dev_table.item(row, c).text()
+                                 for c in range(panel.dev_table.columnCount()))
+    finally:
+        for d in list(win.comm.devices.values()):
+            if d.kind == "ads":
+                d.disconnect()
+        sim.stop()

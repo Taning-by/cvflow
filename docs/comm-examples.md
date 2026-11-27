@@ -206,6 +206,39 @@ print(c.read_holding_registers(0, count=32, device_id=1).registers)
 
 ---
 
+## 示例 D：倍福 PLC（ADS，按变量名）
+
+方案 `demo_ads.json`，对端脚本 `sim_handshake.py ads`。握手时序和示例 B、C 完全一样，区别只在
+信号不是寄存器地址，而是 PLC 全局变量表 `GVL_Vision` 里的变量。PLC 里照这张表声明：
+
+| 数据点 | PLC 变量 | PLC 类型 | 方向 | 轮询 | 含义 |
+|---|---|---|---|---|---|
+| `trigger` | `GVL_Vision.bTrigger` | BOOL | 读写 | 20 ms | PLC 置 TRUE 触发一次检测 |
+| `request_id` | `GVL_Vision.nRequestId` | DINT | 读写 | 20 ms | 本次请求编号，由 PLC 写入 |
+| `ready` | `GVL_Vision.bReady` | BOOL | 写 | — | TRUE＝可以接受新任务 |
+| `busy` | `GVL_Vision.bBusy` | BOOL | 写 | — | TRUE＝正在执行 |
+| `done` | `GVL_Vision.bDone` | BOOL | 写 | — | TRUE＝结果已写完，可以读了 |
+| `result` | `GVL_Vision.nResult` | INT | 写 | — | 1＝OK，2＝NG |
+| `error_code` | `GVL_Vision.nErrorCode` | INT | 写 | — | 0 正常，其余同示例 B |
+| `done_id` | `GVL_Vision.nDoneId` | DINT | 写 | — | 本次完成对应的请求编号 |
+| `ack` | `GVL_Vision.bAck` | BOOL | 读写 | 20 ms | PLC 置 TRUE 表示已取走结果 |
+| `holes` | `GVL_Vision.nHoles` | INT | 写 | — | 孔数 |
+| `x` `y` `angle` `width` | `GVL_Vision.fX` `fY` `fAngle` `fWidth` | REAL | 写 | — | 定位、偏转角、宽度 |
+| `heartbeat` | `GVL_Vision.nHeartbeat` | UINT | 读写 | — | 视觉在线心跳，每秒自增 |
+
+```bash
+# 1) 先跑模拟倍福 PLC（监听 48898，AMS Net ID 127.0.0.1.1.1，ADS 端口 851）
+python examples/sim_handshake.py ads
+
+# 2) 再开 cvflow 并进入运行模式
+cvflow serve examples/solutions/demo_ads.json
+```
+
+接真的倍福 PLC 时：把设备的「PLC 地址」改成 PLC 的 IP，并在 PLC 上加一条指向视觉电脑的路由
+（见 [通信使用说明书](comm-manual.md) 的场景五）。这条链路目前**只在模拟 PLC 上验证过**。
+
+---
+
 ## 常见问题
 
 **连不上 / 脚本一直在等。** 检查 cvflow 是否已经**进入运行模式**——编辑模式下设备不连接、流程也不接受触发。
