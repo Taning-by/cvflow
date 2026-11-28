@@ -37,13 +37,46 @@ MAX_WRITE_BITS = 1968
 MAX_WRITE_WORDS = 123
 
 
-class ModbusException(CommError):
-    """从站回了异常响应（功能码最高位置 1）。"""
+#: 功能码 → （数据区叫法, 参考地址的起点, 读还是写）。报错时用来把"被拒绝的是哪一段"说清楚。
+_FC_AREA = {
+    1: ("线圈 (0x)", 1, "读"), 2: ("离散输入 (1x)", 10001, "读"),
+    3: ("保持寄存器 (4x)", 40001, "读"), 4: ("输入寄存器 (3x)", 30001, "读"),
+    5: ("线圈 (0x)", 1, "写"), 15: ("线圈 (0x)", 1, "写"),
+    6: ("保持寄存器 (4x)", 40001, "写"), 16: ("保持寄存器 (4x)", 40001, "写"),
+}
 
-    def __init__(self, fc: int, code: int) -> None:
+
+def describe_request(fc: int, address: int, count: int) -> str:
+    """一句话说清一次请求读写的是哪一段：协议地址（0 起）和参考地址（40001 这一套）都给出。"""
+    label, base, verb = _FC_AREA.get(fc, (f"功能码 {fc}", 0, "访问"))
+    last = int(address) + max(1, int(count)) - 1
+    if last == address:
+        return f"{verb}{label}协议地址 {address}（参考地址 {base + address}）"
+    return (f"{verb}{label}协议地址 {address}…{last} 共 {count} 个"
+            f"（参考地址 {base + address}…{base + last}）")
+
+
+class ModbusException(CommError):
+    """从站回了异常响应（功能码最高位置 1）。
+
+    这说明**链路是通的、从站也在应答**，只是不接受这一次请求。``request`` 是被拒绝的那次请求
+    读写的是哪一段——异常码 02 最常见，光说"非法数据地址"而不说是哪个地址，现场没法查。
+    """
+
+    def __init__(self, fc: int, code: int, request: str = "") -> None:
         self.fc = fc
         self.code = code
-        super().__init__(f"Modbus 异常响应：功能码 {fc}，异常码 {code}（{EXCEPTION_TEXT.get(code, '未知')}）")
+        self.request = request
+        text = f"Modbus 异常响应：功能码 {fc}，异常码 {code}（{EXCEPTION_TEXT.get(code, '未知')}）"
+        if request:
+            text += f"；被拒绝的请求是：{request}"
+            if code == 0x02:
+                text += "。请核对 PLC 是否开放了这一段、地址有没有差 1（参考地址 40001 对应协议地址 0）"
+        super().__init__(text)
+
+    def at(self, request: str) -> "ModbusException":
+        """补上请求内容后的同一个异常（协议层解析应答时还不知道请求的是哪一段）。"""
+        return ModbusException(self.fc, self.code, request)
 
 
 class ModbusTimeout(CommError):
@@ -402,36 +435,37 @@ class ModbusClient:
                         break
             raise last if last else CommError("请求失败")
 
+    def _call(self, fc: int, pdu: bytes, retries: int, address: int, count: int) -> bytes:
+        """发一次请求并校验应答；从站拒绝时把"请求的是哪一段"补进异常里。"""
+        try:
+            resp = self._exec(pdu, retries)
+            check_response(fc, resp)
+            return resp
+        except ModbusException as e:
+            raise e.at(describe_request(fc, address, count)) from None
+
     # ---- 读 ----
     def read_bits(self, area: str, address: int, count: int) -> list[bool]:
         fc = 1 if area == "coil" else 2
-        resp = self._exec(pdu_read(fc, address, count), self.read_retries)
-        check_response(fc, resp)
-        return parse_bits(resp, count)
+        return parse_bits(self._call(fc, pdu_read(fc, address, count), self.read_retries, address, count), count)
 
     def read_words(self, area: str, address: int, count: int) -> list[int]:
         fc = 3 if area == "holding" else 4
-        resp = self._exec(pdu_read(fc, address, count), self.read_retries)
-        check_response(fc, resp)
-        return parse_words(resp, count)
+        return parse_words(self._call(fc, pdu_read(fc, address, count), self.read_retries, address, count), count)
 
     # ---- 写 ----
     def write_coil(self, address: int, value: bool) -> None:
-        resp = self._exec(pdu_write_coil(address, bool(value)), self.write_retries)
-        check_response(5, resp)
+        self._call(5, pdu_write_coil(address, bool(value)), self.write_retries, address, 1)
 
     def write_register(self, address: int, value: int) -> None:
-        resp = self._exec(pdu_write_register(address, value), self.write_retries)
-        check_response(6, resp)
+        self._call(6, pdu_write_register(address, value), self.write_retries, address, 1)
 
     def write_coils(self, address: int, bits: list[bool]) -> None:
         if len(bits) == 1:
             return self.write_coil(address, bits[0])
-        resp = self._exec(pdu_write_coils(address, bits), self.write_retries)
-        check_response(15, resp)
+        self._call(15, pdu_write_coils(address, bits), self.write_retries, address, len(bits))
 
     def write_registers(self, address: int, values: list[int], force_multi: bool = False) -> None:
         if len(values) == 1 and not force_multi:
             return self.write_register(address, values[0])
-        resp = self._exec(pdu_write_registers(address, values), self.write_retries)
-        check_response(16, resp)
+        self._call(16, pdu_write_registers(address, values), self.write_retries, address, len(values))

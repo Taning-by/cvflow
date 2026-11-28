@@ -42,6 +42,9 @@ class Trigger:
     device: str = ""
     message: str = ""
     timestamp: float = field(default_factory=time.time)
+    #: 随触发一起送来的图像：采集节点 id → Image。相机硬触发时，帧是相机自己来的而不是流程去要的，
+    #: 守帧线程取到后连同触发一起交给流程，采集节点直接用这一帧。不进 to_dict（图像不该进日志）。
+    frames: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> dict:
         return {"source": self.source.value, "device": self.device, "message": self.message,
@@ -93,6 +96,12 @@ class _Job:
 class FlowRunner:
     """Owns one flow and executes it, either inline or on its worker thread."""
 
+    #: 硬触发的相机取图出错（没接上 / 掉线）后，隔多久再试
+    FRAME_RETRY_S = 2.0
+    #: 硬触发来的帧最多排几张队。帧很大（一张 2000 万像素彩色图约 60 MB），而且排得越长，
+    #: 出结果时工件早就过去了——流程跑不过来时宁可丢帧并报出来，不让内存和延迟一起涨
+    FRAME_QUEUE_MAX = 8
+
     def __init__(self, graph: Graph, variables: GlobalVariables | None = None,
                  bus: EventBus | None = None, max_queue: int = 64) -> None:
         self.graph = graph
@@ -116,6 +125,9 @@ class FlowRunner:
         self._branch_busy: dict[str, int] = {}     # 每一路还有几次触发没跑完（界面上的触发图标据此显示）
         self._active = 0                           # 正在执行的运行次数（通信层的"忙"判断用）
         self._active_lock = threading.Lock()
+        # 相机硬触发：每个"来图自动运行"的采集节点一个守帧线程（见 _frame_loop）
+        self._frame_threads: dict[str, threading.Thread] = {}
+        self._frame_stop = threading.Event()
 
     @property
     def name(self) -> str:
@@ -150,12 +162,14 @@ class FlowRunner:
         self._thread = threading.Thread(target=self._worker, name=f"flow-{self.name}", daemon=True)
         self._thread.start()
         self.bus.emit(events.RUNNER_STATE, flow=self.name, running=True)
+        self._start_frame_listeners()          # 先于定时器：有硬触发相机时定时器要让路
         if self._timer_interval:
             self._start_timer()
         return errors
 
     def stop(self, timeout: float = 5.0, teardown: bool = True) -> None:
         self._stop_timer()
+        self._stop_frame_listeners(timeout)    # 必须先于 teardown：相机关了之后不能还有线程在取图
         if self._thread is not None:
             self._stop.set()
         if self._branch_threads:
@@ -318,6 +332,78 @@ class FlowRunner:
                     self._branch_busy[node_id] = max(0, self._branch_busy.get(node_id, 1) - 1)
                 job.done.set()
 
+    # ---- 相机硬触发：来一帧跑一次 ----
+    def frame_listeners(self) -> list[str]:
+        """正在守帧的采集节点 id。"""
+        return [nid for nid, t in self._frame_threads.items() if t.is_alive()]
+
+    def _start_frame_listeners(self) -> None:
+        self._frame_stop.clear()
+        for nid, node in self.graph.nodes.items():
+            driven = getattr(node, "frame_driven", None)
+            if not callable(driven) or not driven():
+                continue
+            t = threading.Thread(target=self._frame_loop, args=(nid,),
+                                 name=f"frames-{self.name}-{node.name}", daemon=True)
+            self._frame_threads[nid] = t
+            self._notify_frame_listening(node, True)
+            t.start()
+            log.info("流程 %s：%s 是硬触发，开始等相机来图，来一帧跑一次", self.name, node.name)
+
+    def _stop_frame_listeners(self, timeout: float = 5.0) -> None:
+        self._frame_stop.set()
+        threads, self._frame_threads = self._frame_threads, {}
+        for nid, t in threads.items():
+            t.join(timeout)
+            if nid in self.graph.nodes:
+                self._notify_frame_listening(self.graph.nodes[nid], False)
+
+    @staticmethod
+    def _notify_frame_listening(node, on: bool) -> None:
+        """告诉采集节点守帧线程开没开着：开着的时候相机只由守帧线程取图。"""
+        notify = getattr(node, "set_frame_listening", None)
+        if callable(notify):
+            notify(on)
+
+    def _frame_loop(self, node_id: str) -> None:
+        """守着一台硬触发的相机：外部信号一来、相机出一帧，就带着这一帧触发它所在的那一路。
+
+        硬触发的节拍在相机那一头（传感器 / PLC 的脉冲），流程这边没有任何事件可等——以前只能
+        开"连续运行"去撞：每次运行在采集节点上干等一个超时，信号没来就报"没有取到图像"，
+        现场看上去就是"硬触发连不上"。这里把方向反过来：相机来图 → 触发流程。
+        """
+        node = self.graph.nodes[node_id]
+        last_error = ""
+        dropped, warned_at = 0, 0.0
+        while not self._frame_stop.is_set():
+            try:
+                img = node.wait_frame(0.2)
+            except Exception as e:             # 相机没开起来 / 掉线：隔一会儿再试，接回来能自己恢复
+                msg = str(e)
+                if msg != last_error:          # 同一个原因只报一次，不刷屏
+                    last_error = msg
+                    log.warning("流程 %s：%s 等硬触发图像时出错，稍后重试：%s", self.name, node.name, msg)
+                self._frame_stop.wait(self.FRAME_RETRY_S)
+                continue
+            if last_error:
+                log.info("流程 %s：%s 恢复取图", self.name, node.name)
+                last_error = ""
+            if img is None:
+                continue
+            if max(self.branch_pending(node_id), self._queue.qsize()) >= self.FRAME_QUEUE_MAX:
+                self.stats.dropped += 1
+                dropped += 1
+                if time.monotonic() - warned_at >= 5.0:      # 高帧率下每帧报一条会刷屏
+                    log.warning("流程 %s：%s 来图比流程跑得快，已有 %d 帧在排队，丢弃了 %d 帧",
+                                self.name, node.name, self.FRAME_QUEUE_MAX, dropped)
+                    dropped, warned_at = 0, time.monotonic()
+                continue
+            try:
+                self.trigger_source(node_id, Trigger(TriggerSource.CAMERA, device=node.name,
+                                                     frames={node_id: img}))
+            except Exception:
+                log.exception("流程 %s：%s 来图后触发流程失败", self.name, node.name)
+
     def set_continuous(self, interval_s: float | None) -> None:
         """Fire TIMER triggers every ``interval_s`` seconds while running (None/0 disables)."""
         self._timer_interval = interval_s if interval_s and interval_s > 0 else None
@@ -363,8 +449,15 @@ class FlowRunner:
 
     def _timer_loop(self) -> None:
         interval = self._timer_interval or 1.0
+        told = False
         while not self._timer_stop.is_set() and not self._stop.is_set():
-            if self._queue.empty():  # never let timer triggers pile up
+            if self._frame_threads:
+                # 流程里有硬触发相机在守帧：节拍由相机来图决定。定时再去跑只会在相机节点上
+                # 干等到超时、报"没有取到图像"，所以这里让路
+                if not told:
+                    told = True
+                    log.info("流程 %s：有硬触发相机在等来图，“连续运行”不再定时触发", self.name)
+            elif self._queue.empty():  # never let timer triggers pile up
                 self.trigger(Trigger(TriggerSource.TIMER))
             self._timer_stop.wait(interval)
 

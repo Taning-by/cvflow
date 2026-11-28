@@ -214,3 +214,179 @@ def test_s7_against_snap7_server(reg):
         mgr.shutdown()
         server.stop()
         server.destroy()
+
+
+# ---------------------------------------------------------------- 从站拒绝请求 ≠ 断线
+class _PickyPlc:
+    """只认 ``valid`` 里那些保持寄存器地址的最小 Modbus TCP 从站，别的一律回异常码 02。
+
+    现场的 PLC 就是这样：只开放程序里映射过的那几段，地址不连续，读到没映射的就拒绝。
+    """
+
+    def __init__(self, valid):
+        import socket
+        import threading
+        self.valid = set(valid)
+        self.values: dict[int, int] = {}
+        self.requests: list[tuple[int, int, int]] = []
+        self._srv = socket.socket()
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(4)
+        self.port = self._srv.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        import threading
+        while True:
+            try:
+                conn, _ = self._srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        import struct
+        try:
+            while True:
+                head = conn.recv(7)
+                if len(head) < 7:
+                    return
+                tid, _proto, length, unit = struct.unpack(">HHHB", head)
+                pdu = conn.recv(length - 1)
+                fc = pdu[0]
+                addr, count = struct.unpack(">HH", pdu[1:5])
+                self.requests.append((fc, addr, count))
+                if fc == 3 and all(a in self.valid for a in range(addr, addr + count)):
+                    out = bytes([3, count * 2]) + b"".join(
+                        struct.pack(">H", self.values.get(a, 0)) for a in range(addr, addr + count))
+                else:
+                    out = bytes([fc | 0x80, 2])
+                conn.sendall(struct.pack(">HHHB", tid, 0, len(out) + 1, unit) + out)
+        except OSError:
+            pass
+
+    def close(self):
+        self._srv.close()
+
+
+@pytest.fixture
+def picky_plc():
+    made = []
+
+    def make(valid):
+        made.append(_PickyPlc(valid))
+        return made[-1]
+
+    yield make
+    for p in made:
+        p.close()
+
+
+def _point(name, address, **kw):
+    return {"name": name, "area": "holding", "address": address, "dtype": "int16", "poll_ms": 20, **kw}
+
+
+def _picky_client(mgr, plc, points=(), **cfg):
+    dev = mgr.add_device("plc", "modbus_tcp_client",
+                         {"host": "127.0.0.1", "port": plc.port, "poll_ms": 20, "watch_count": 0, **cfg})
+    assert dev.load_points(list(points)) == []
+    return dev
+
+
+def test_test_connection_says_which_address_was_rejected(picky_plc):
+    """现场报的就是这句"已连接但请求被拒绝…异常码 2"：要说清被拒的是哪个地址，否则没法查。"""
+    mgr = CommManager(EventBus())
+    try:
+        dev = _picky_client(mgr, picky_plc(range(100, 110)))          # PLC 没有 40001
+        ok, msg = dev.test_connection()
+        assert not ok
+        assert "已连接但请求被拒绝" in msg and "异常码 2" in msg
+        assert "协议地址 0" in msg and "40001" in msg                  # 被拒绝的是哪个地址
+        assert "监视起始地址" in msg                                    # 以及这个地址是哪来的
+        dev.load_points([_point("trigger", 100)])
+        ok, msg = dev.test_connection()
+        assert ok and "trigger" in msg
+    finally:
+        mgr.shutdown()
+
+
+def test_rejected_watch_window_does_not_take_the_device_down(picky_plc):
+    """老方案里存着"监视窗口 0 起 8 个"，而 PLC 没开放这一段：以前整台设备永远连不上。"""
+    plc = picky_plc(range(100, 110))
+    plc.values[100] = 5
+    mgr = CommManager(EventBus())
+    try:
+        dev = _picky_client(mgr, plc, [_point("trigger", 100)], watch_address=0, watch_count=8)
+        dev.connect()
+        assert _wait(lambda: dev.connected)
+        assert _wait(lambda: dev.point_value("trigger").valid)
+        assert dev.point_value("trigger").value == 5                   # 数据点照常读
+        assert _wait(lambda: "监视窗口" in dev.last_error)
+        assert "协议地址 0…7" in dev.last_error and "监视字数" in dev.last_error
+        time.sleep(0.3)
+        assert dev.connected                                           # 一直连着，没有反复重连
+        assert dev.generation == 1
+    finally:
+        mgr.shutdown()
+
+
+def test_one_rejected_point_leaves_the_others_running(picky_plc):
+    plc = picky_plc(range(100, 110))
+    mgr = CommManager(EventBus())
+    try:
+        dev = _picky_client(mgr, plc, [_point("good", 100), _point("bad", 500)])
+        changes = []
+        dev.on_point_change(lambda d, p, old, new: changes.append((p.name, old, new)))
+        dev.connect()
+        assert _wait(lambda: dev.connected and dev.point_value("good").valid)
+        assert _wait(lambda: "bad" in dev.last_error)
+        assert "协议地址 500" in dev.last_error
+        bad = dev.point_value("bad")
+        assert not bad.valid and "协议地址 500" in bad.error
+        plc.values[100] = 1
+        assert _wait(lambda: ("good", 0, 1) in changes)                # 好的那个点照常触发
+        assert dev.connected and dev.generation == 1
+        errors = dev.stats["errors"]
+        time.sleep(0.3)
+        assert dev.stats["errors"] == errors                           # 同一条原因只报一次，不刷屏
+    finally:
+        mgr.shutdown()
+
+
+def test_rejected_point_recovers_once_the_plc_maps_it(picky_plc, monkeypatch):
+    from cvflow.comm.modbus import ModbusTcpClientDevice
+    monkeypatch.setattr(ModbusTcpClientDevice, "REJECT_RETRY_S", 0.05)
+    plc = picky_plc(range(100, 110))
+    mgr = CommManager(EventBus())
+    try:
+        dev = _picky_client(mgr, plc, [_point("late", 500)])
+        dev.connect()
+        assert _wait(lambda: "late" in dev.last_error)
+        plc.values[500] = 9
+        plc.valid.add(500)                                             # 电气把这个地址加进了映射
+        assert _wait(lambda: dev.point_value("late").valid)
+        pv = dev.point_value("late")
+        assert pv.value == 9 and not pv.stale and not pv.error
+        assert dev.last_error == ""
+    finally:
+        mgr.shutdown()
+
+
+def test_merged_read_over_an_unmapped_gap_falls_back_to_single_points(picky_plc):
+    """相邻的点会合并成一次读、顺手读到中间的空洞；空洞在 PLC 里不存在时整块被拒，
+    而每个点单独读都是好的——这时要拆开读，不能让两个好点一起读不到。"""
+    plc = picky_plc({100, 104})
+    plc.values.update({100: 3, 104: 4})
+    mgr = CommManager(EventBus())
+    try:
+        dev = _picky_client(mgr, plc, [_point("a", 100), _point("b", 104)])
+        dev.connect()
+        assert _wait(lambda: dev.point_value("a").valid and dev.point_value("b").valid)
+        assert (dev.point_value("a").value, dev.point_value("b").value) == (3, 4)
+        assert (3, 100, 5) in plc.requests                             # 先试过合并读
+        assert dev.connected and dev.last_error == ""
+        n = plc.requests.count((3, 100, 5))
+        time.sleep(0.2)
+        assert plc.requests.count((3, 100, 5)) == n                    # 之后不再合并读
+    finally:
+        mgr.shutdown()

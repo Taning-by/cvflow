@@ -166,7 +166,10 @@ class GenICamCamera(Camera):
                     return (data.reshape(h, w) >> (bits - 8)).astype(np.uint8)
                 raise CameraError(f"GenICam：不支持的像素格式 {fmt}")
         except Exception as e:
-            if "timeout" in str(e).lower():
+            # 超时是常态（等硬触发），按"这一轮没图"处理。harvesters 抛的是 TimeoutException，
+            # 消息可能为空、也可能写成 "timed out"，所以类型名和消息都看
+            text = f"{type(e).__name__} {e}".lower()
+            if "timeout" in text or "timed out" in text:
                 return None
             raise
 

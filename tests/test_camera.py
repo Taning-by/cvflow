@@ -1,11 +1,14 @@
+import queue
 import socket
 import struct
 import threading
 import time
 
+import numpy as np
 import pytest
 
 from cvflow.camera import discovery, enumerate_cameras
+from cvflow.camera.base import Camera, CameraError
 from cvflow.camera import test_camera as camera_test
 from cvflow.camera.discovery import GigEDevice, build_discovery_ack, parse_discovery_ack
 
@@ -105,3 +108,289 @@ def test_camera_node_software_trigger_and_settings(reg, images_dir):
     r = eng.run()
     assert r.ok and r.node_results[n.id].outputs["frame_id"] == 1
     eng.teardown_nodes()
+
+
+# ---------------------------------------------------------------- 硬触发：来图自动运行
+class _PulsedCamera(Camera):
+    """假的硬触发相机：``pulse()`` 相当于外部信号来了一次，相机出一帧；没信号时取图超时。"""
+
+    kind = "hik"
+    made: dict = {}
+
+    def __init__(self, name, config=None):
+        super().__init__(name, config)
+        self.frames: queue.Queue = queue.Queue()
+        _PulsedCamera.made[name] = self
+
+    def open(self):
+        self.is_open = True
+
+    def close(self):
+        self.is_open = False
+
+    def _grab_raw(self, timeout_s):
+        try:
+            return self.frames.get(timeout=timeout_s)
+        except queue.Empty:
+            return None
+
+    def pulse(self, value=0):
+        self.frames.put(np.full((4, 4), value, np.uint8))
+
+
+@pytest.fixture
+def pulsed_camera(monkeypatch):
+    from cvflow.camera import manager
+    monkeypatch.setitem(manager.CAMERA_KINDS, "hik", _PulsedCamera)
+    _PulsedCamera.made = {}
+    yield _PulsedCamera.made
+    manager.camera_manager.close_all()
+
+
+def _hw_runner(reg, **values):
+    from cvflow.core import FlowRunner, Graph
+    g = Graph("hw")
+    n = g.add_node(reg.create("source.camera", name="相机", values={
+        "camera": "hw_cam", "kind": "hik", "trigger_mode": "hardware", "timeout_s": 0.2, **values}))
+    return FlowRunner(g), n
+
+
+def _until(cond, timeout=5.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_hardware_trigger_runs_the_flow_once_per_frame(reg, pulsed_camera):
+    """硬触发的节拍在相机那一头：运行模式下来一帧跑一次，没信号时既不跑也不报错。"""
+    from cvflow.core import TriggerSource
+    runner, node = _hw_runner(reg)
+    try:
+        assert runner.start() == []
+        assert runner.frame_listeners() == [node.id]
+        time.sleep(0.5)                                   # 没有触发信号：安静地等，不产生运行
+        assert runner.stats.count == 0
+        cam = pulsed_camera["hw_cam"]
+        for i in range(3):
+            cam.pulse(i + 1)
+            assert _until(lambda: runner.stats.count == i + 1)
+        r = runner.last_result
+        assert r.ok and r.trigger.source == TriggerSource.CAMERA
+        out = r.node_results[node.id].outputs
+        assert out["frame_id"] == 3 and int(out["image"].data[0, 0]) == 3     # 用的就是相机送来的那一帧
+        assert "frames" not in r.trigger.to_dict()                            # 图像不进触发记录
+    finally:
+        runner.stop()
+    assert runner.frame_listeners() == []
+    assert not pulsed_camera["hw_cam"].is_open
+
+
+def test_hardware_trigger_listener_is_opt_out_and_only_for_hardware_mode(reg, pulsed_camera):
+    for values in ({"run_on_frame": False}, {"trigger_mode": "software"}, {"trigger_mode": "off"}):
+        runner, _ = _hw_runner(reg, **values)
+        try:
+            runner.start()
+            assert runner.frame_listeners() == []
+        finally:
+            runner.stop()
+
+
+def test_hardware_trigger_manual_run_explains_the_timeout(reg, pulsed_camera):
+    """编辑模式下手动点运行：信号没来时的报错要告诉用户硬触发该怎么用。"""
+    runner, node = _hw_runner(reg)
+    r = runner.run_once()
+    assert not r.ok
+    assert "硬触发" in r.node_results[node.id].error and "运行模式" in r.node_results[node.id].error
+    pulsed_camera["hw_cam"].pulse(7)                      # 信号在等待窗口里到了，手动运行照样能取到
+    assert runner.run_once().ok
+    runner.engine.teardown_nodes()
+
+
+def test_hardware_trigger_listener_recovers_after_camera_error(reg, pulsed_camera, monkeypatch):
+    """相机一开始没接上（取图报错）：守帧线程隔一会儿重试，接上之后自己恢复，不用重启运行模式。"""
+    from cvflow.core import FlowRunner
+    monkeypatch.setattr(FlowRunner, "FRAME_RETRY_S", 0.05)
+    runner, node = _hw_runner(reg)
+    state = {"fail": True, "calls": 0}
+    orig = node.wait_frame
+
+    def flaky(timeout_s):
+        state["calls"] += 1
+        if state["fail"]:
+            raise CameraError("MVS：未发现任何相机")
+        return orig(timeout_s)
+
+    node.wait_frame = flaky
+    try:
+        runner.start()
+        assert _until(lambda: state["calls"] >= 2)        # 出错后在重试，线程没死
+        assert runner.stats.count == 0
+        state["fail"] = False                             # 相机接上了
+        pulsed_camera["hw_cam"].pulse(1)
+        assert _until(lambda: runner.stats.count == 1)
+    finally:
+        runner.stop()
+
+
+def test_hardware_trigger_other_runs_wait_for_the_listener_instead_of_grabbing(reg, pulsed_camera):
+    """运行模式下守帧线程在跑时又来一次手动 / 通信触发：这次运行等守帧线程把下一帧交给它，
+    不自己去相机取图（两个线程抢同一台相机谁拿到全凭运气），而且这一帧只进一次流程。"""
+    from cvflow.core import Trigger, TriggerSource
+    runner, node = _hw_runner(reg, timeout_s=3.0)
+    try:
+        runner.start()
+        cam = pulsed_camera["hw_cam"]
+        grabbers = set()
+        orig = cam._grab_raw
+
+        def spy(timeout_s):
+            grabbers.add(threading.current_thread().name)
+            return orig(timeout_s)
+
+        cam._grab_raw = spy
+        done = {}
+        t = threading.Thread(target=lambda: done.update(
+            r=runner.trigger(Trigger(TriggerSource.MANUAL), wait=True, timeout=10)), daemon=True)
+        t.start()
+        time.sleep(0.4)                                   # 手动那次运行已经停在相机节点上等帧
+        cam.pulse(9)
+        t.join(10)
+        r = done["r"]
+        assert r is not None and r.ok and r.trigger.source == TriggerSource.MANUAL
+        assert int(r.node_results[node.id].outputs["image"].data[0, 0]) == 9
+        time.sleep(0.4)
+        assert runner.stats.count == 1                    # 同一帧没有再另起一次运行
+        assert all(name.startswith("frames-") for name in grabbers), grabbers   # 取图的只有守帧线程
+        cam.pulse(10)                                     # 之后照常来一帧跑一次
+        assert _until(lambda: runner.stats.count == 2)
+        assert runner.last_result.trigger.source == TriggerSource.CAMERA
+    finally:
+        runner.stop()
+
+
+def test_hardware_trigger_manual_run_in_run_mode_times_out_cleanly(reg, pulsed_camera):
+    from cvflow.core import Trigger, TriggerSource
+    runner, node = _hw_runner(reg, timeout_s=0.3)
+    try:
+        runner.start()
+        t0 = time.time()
+        r = runner.trigger(Trigger(TriggerSource.MANUAL), wait=True, timeout=10)
+        assert r is not None and not r.ok and time.time() - t0 < 2.0
+        assert "硬触发" in r.node_results[node.id].error
+        pulsed_camera["hw_cam"].pulse(1)                  # 超时之后流程没被卡住，来图照常跑
+        assert _until(lambda: runner.stats.count == 2 and runner.last_result.ok)
+    finally:
+        runner.stop()
+
+
+def test_continuous_mode_steps_aside_for_a_hardware_triggered_camera(reg, pulsed_camera):
+    """以前硬触发只能开"连续运行"去撞，没信号时每轮都报"没有取到图像"。现在来图驱动，定时器让路。"""
+    runner, _ = _hw_runner(reg, timeout_s=0.1)
+    try:
+        runner.set_continuous(0.05)
+        runner.start()
+        time.sleep(0.6)
+        assert runner.continuous and runner.stats.count == 0 and runner.stats.error == 0
+        pulsed_camera["hw_cam"].pulse(1)
+        assert _until(lambda: runner.stats.count == 1)
+        assert runner.stats.error == 0
+    finally:
+        runner.stop()
+
+
+def test_hardware_trigger_only_runs_its_own_branch(reg, pulsed_camera):
+    """两台相机各有触发节点时，哪台来图就只跑哪一路，另一路不被拖去取图。"""
+    from cvflow.core import FlowRunner, Graph
+    from cvflow.core.node import NodeStatus
+    g = Graph("two")
+    cams = {}
+    for name in ("a", "b"):
+        trig = g.add_node(reg.create("source.trigger", name=f"触发{name}"))
+        cam = g.add_node(reg.create("source.camera", name=f"相机{name}", values={
+            "camera": f"hw_{name}", "kind": "hik", "trigger_mode": "hardware", "timeout_s": 0.2}))
+        g.add_link(trig.id, "trigger", cam.id, "trigger")
+        cams[name] = cam
+    runner = FlowRunner(g)
+    try:
+        assert runner.start() == []
+        assert sorted(runner.frame_listeners()) == sorted(c.id for c in cams.values())
+        pulsed_camera["hw_a"].pulse(5)
+        assert _until(lambda: runner.last_result is not None)
+        time.sleep(0.5)
+        r = runner.last_result
+        assert r.ok and r.node_results[cams["a"].id].status == NodeStatus.OK
+        assert cams["b"].id not in r.node_results or r.node_results[cams["b"].id].status != NodeStatus.OK
+        assert runner.stats.count == 1 and runner.stats.error == 0
+        pulsed_camera["hw_b"].pulse(6)
+        assert _until(lambda: runner.stats.count == 2)
+        r = runner.last_result
+        assert r.ok and int(r.node_results[cams["b"].id].outputs["image"].data[0, 0]) == 6
+    finally:
+        runner.stop()
+
+
+def test_camera_node_setup_does_not_reopen_an_open_camera(reg, pulsed_camera):
+    """厂商 SDK 是独占的：相机已经开着时再 open 一次会报"被占用"。"""
+    runner, node = _hw_runner(reg)
+    opens = []
+    node.setup()
+    cam = pulsed_camera["hw_cam"]
+    orig = cam.open
+    cam.open = lambda: (opens.append(1), orig())[1]
+    node.setup()
+    assert cam.is_open and opens == []
+    node.teardown()
+
+
+def test_genicam_fetch_timeout_is_no_frame_not_an_error():
+    """harvesters 的超时异常消息可能是空的，只能靠类型名认出来；认不出来的话等硬触发时每一轮都报错。"""
+    from cvflow.camera.genicam_cam import GenICamCamera
+
+    class TimeoutException(Exception):
+        pass
+
+    class Acquirer:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def fetch(self, timeout=None):
+            raise self.exc
+
+    cam = GenICamCamera("g", {})
+    for exc in (TimeoutException(), RuntimeError("GenTL: operation timed out"), RuntimeError("fetch timeout")):
+        cam._ia = Acquirer(exc)
+        assert cam._grab_raw(0.01) is None
+    cam._ia = Acquirer(RuntimeError("device lost"))
+    with pytest.raises(RuntimeError):
+        cam._grab_raw(0.01)
+    cam._ia = None
+
+
+def test_hardware_trigger_drops_frames_when_the_flow_cannot_keep_up(reg, pulsed_camera):
+    """来图比流程跑得快：排队有上限，超出的丢掉并计数，不能无限攒图把内存吃光。"""
+    from cvflow.core import FlowRunner, Graph
+    g = Graph("slow")
+    cam_node = g.add_node(reg.create("source.camera", name="相机", values={
+        "camera": "hw_cam", "kind": "hik", "trigger_mode": "hardware", "timeout_s": 0.2}))
+    delay = g.add_node(reg.create("logic.delay", name="慢", values={"ms": 150}))
+    g.add_link(cam_node.id, "frame_id", delay.id, "value")
+    runner = FlowRunner(g)
+    try:
+        assert runner.start() == []
+        cam = pulsed_camera["hw_cam"]
+        for i in range(40):
+            cam.pulse(i)
+        assert _until(lambda: cam.frames.empty() and runner.pending() == 0 and not runner.busy, timeout=15)
+        time.sleep(0.3)
+        assert runner.stats.dropped > 0
+        assert runner.stats.count + runner.stats.dropped == 40          # 每一帧要么跑了、要么记了丢弃
+        assert runner.stats.count <= FlowRunner.FRAME_QUEUE_MAX + 12
+        assert runner.stats.error == 0
+        cam.pulse(1)                                                    # 缓过来之后照常工作
+        n = runner.stats.count
+        assert _until(lambda: runner.stats.count == n + 1)
+    finally:
+        runner.stop()

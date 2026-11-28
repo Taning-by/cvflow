@@ -28,7 +28,7 @@ CVFlow 是一个用 Python 全栈实现的工业视觉软件雏形，对标 Visi
 给产线机器用的是安装程序，不需要装 Python：
 
 ```powershell
-CVFlow-Setup-1.1.0-x64.exe          # 双击，下一步到底
+CVFlow-Setup-1.1.1-x64.exe          # 双击，下一步到底
 ```
 
 一个安装包，**GPU 推理支持是可勾选的组件**：主程序约 530 MB（装完就能用，推理跑 CPU），
@@ -36,7 +36,7 @@ CVFlow-Setup-1.1.0-x64.exe          # 双击，下一步到底
 没有 NVIDIA 显卡的机器不勾即可，软件照常用。装完可选立即跑一次自检，当场知道 CUDA 行不行。
 
 程序装在 `C:\Program Files\CVFlow`，方案/日志/存图在 `%ProgramData%\CVFlow`（可写）。
-静默安装：`CVFlow-Setup-1.1.0-x64.exe /SILENT /DIR="C:\CVFlow"`。
+静默安装：`CVFlow-Setup-1.1.1-x64.exe /SILENT /DIR="C:\CVFlow"`。
 
 自己打包：见 [packaging/README.md](packaging/README.md)（PyInstaller + Inno Setup，一条命令）。
 
@@ -232,6 +232,8 @@ cvflow cameras --gige     # 再加上网络相机的广播搜索（几秒）
    * 高级参数「**迈德威视 SDK 目录**」：填 `mvsdk.py` 所在的目录（或设环境变量 `MVSDK_PATH`，
      两者都没有时会去几个常见安装路径找）
    * 触发模式：`off` 自由采集 / `software` 软触发 / `hardware` 硬件触发（PLC 接线触发）
+     硬件触发时节拍在相机那一头：切到**运行模式**后软件守着相机，来一帧自动跑一次流程，不用开「连续运行」
+     （相机节点的「来图自动运行」，默认开；PLC 另外还通过通信触发这条流程时关掉它）
 4. 点节点上的**触发图标**取一帧，确认出图。
 
 **用演示软件占着相机的话 CVFlow 打不开它** —— 这类 SDK 一般是独占的，先把厂商软件关掉。

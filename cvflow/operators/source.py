@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import os
+import queue
+import threading
 from pathlib import Path
 
 import cv2
@@ -179,8 +181,12 @@ class CameraSource(Node):
               Param("trigger_mode", "keep", "enum", choices=["keep", "off", "software", "hardware"],
                     label="触发方式", visible_if=_REAL,
                     description="keep=沿用相机当前设置 off=自由采集 software=软触发 hardware=外部触发"),
+              Param("run_on_frame", True, "bool", label="来图自动运行", visible_if="trigger_mode=hardware",
+                    description="运行模式下守着相机：外部信号每触发一次、相机出一帧，流程就自动跑一次，"
+                                "不用开“连续运行”。PLC 另外还通过通信触发这条流程时关掉它"
+                                "（那种用法是通信先触发流程、流程再等这一帧）"),
               Param("trigger_source", "Line0", "string", label="触发信号线", advanced=True,
-                    visible_if=_REAL, description="硬件触发用哪根线"),
+                    visible_if=_REAL, description="硬件触发用哪根线（迈德威视用相机自己存的外触发设置，不看这一项）"),
               Param("exposure_us", 0.0, "float", min=0, max=10_000_000, label="曝光时间（微秒）",
                     visible_if=_REAL, description="0 表示沿用相机当前曝光"),
               Param("gain", -1.0, "float", min=-1, max=100, label="增益", visible_if=_REAL,
@@ -203,6 +209,10 @@ class CameraSource(Node):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self._full: Image | None = None          # 裁剪前的整帧，界面上拖 ROI 框时用
+        # 硬触发守帧（见 wait_frame / _grab）：守帧线程在跑时，相机只由它一个人取图
+        self._listening = False
+        self._waiter: queue.Queue | None = None  # 有一次运行正等着要帧时，守帧线程把帧交到这里
+        self._waiter_lock = threading.Lock()
 
     def roi_reference_image(self):
         return self._full
@@ -231,26 +241,94 @@ class CameraSource(Node):
         return cfg
 
     def setup(self, ctx=None):
-        camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config()).open()
+        cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config())
+        if not cam.is_open:                      # 已经开着就别再开一次：厂商 SDK 是独占的，重复打开会报"被占用"
+            cam.open()
+
+    # ---- 硬触发：来图自动运行（由 FlowRunner 的守帧线程调用）----
+    def frame_driven(self) -> bool:
+        """这个节点是不是该由相机来图驱动：硬触发 + 勾了“来图自动运行” + 真有硬触发的相机类型。"""
+        return (self.get("kind") in ("hik", "mindvision", "genicam")
+                and self.get("trigger_mode") == "hardware" and bool(self.get("run_on_frame")))
+
+    def set_frame_listening(self, on: bool) -> None:
+        """守帧线程开始 / 结束时由 FlowRunner 通知。开着的时候，流程不再自己去相机取图。"""
+        self._listening = bool(on)
+
+    def wait_frame(self, timeout_s: float):
+        """等相机来一帧，返回它；这段时间里没有触发信号就返回 None。
+
+        相机没开会顺带打开（掉线后重连靠它）。来图时如果正好有一次运行停在本节点上等帧
+        （运行模式下的手动运行、通信触发），这一帧就交给那次运行、这里返回 None——
+        一帧只进一次流程，不会既交给它又另起一次运行。
+        """
+        cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config())
+        img = cam.grab(timeout_s)
+        if img is None:
+            return None
+        with self._waiter_lock:
+            waiter, self._waiter = self._waiter, None
+            if waiter is not None:
+                waiter.put(img)
+                return None
+        return img
+
+    def _await_listener(self, timeout_s: float):
+        """守帧线程在跑时，流程要帧不自己去取，而是排在这里等它交过来；超时返回 None。
+
+        两个线程同时去取同一台相机的图，谁拿到全凭抢锁，所以只留守帧线程一个取图的。
+        """
+        waiter: queue.Queue = queue.Queue(1)
+        with self._waiter_lock:
+            self._waiter = waiter
+        try:
+            return waiter.get(timeout=timeout_s)
+        except queue.Empty:
+            with self._waiter_lock:
+                if self._waiter is waiter:
+                    self._waiter = None
+            try:
+                return waiter.get_nowait()       # 刚好压着超时交过来的那一帧不能丢
+            except queue.Empty:
+                return None
 
     def teardown(self):
         camera_manager.close(self.get("camera"))
 
-    def process(self, ctx, inputs):
+    def _grab(self, ctx):
+        """流程主动去要一帧（手动运行、定时、通信触发）。"""
         cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config())
-        if self.get("trigger_mode") == "software":
-            if not cam.is_open:
-                cam.open()
-            cam.software_trigger()
-        img = cam.grab(float(self.get("timeout_s")))
+        mode = str(self.get("trigger_mode"))
+        if self._listening:
+            img = self._await_listener(float(self.get("timeout_s")))
+        else:
+            if mode == "software":
+                if not cam.is_open:
+                    cam.open()
+                cam.software_trigger()
+            img = cam.grab(float(self.get("timeout_s")))
+        if img is not None:
+            return img
+        if mode == "keep":
+            why = "相机多半停在触发模式等信号——先把触发模式改成 off 自由采集试一次"
+        elif mode == "hardware" and self._listening:
+            why = ("触发模式是硬触发：这段时间里相机没有收到外部触发信号。运行模式下来一帧会自动跑一次，"
+                   "不需要手动运行；一直不来图就核对触发接线、触发信号线和 PLC 是否真的发了脉冲")
+        elif mode == "hardware":
+            why = ("触发模式是硬触发：这段时间里相机没有收到外部触发信号。硬触发的节拍在相机那一头，"
+                   "不用手动点运行——切到运行模式后来一帧自动跑一次（“来图自动运行”）；"
+                   "一直不来图就核对触发接线、触发信号线和 PLC 是否真的发了脉冲")
+        else:
+            why = f"触发模式是 {mode}，确认触发信号真的到了相机"
+        raise NodeError(f"相机 {cam.name!r}：{self.get('timeout_s')} 秒内没有取到图像。{why}；"
+                        f"也可能是防火墙拦了图像流（GigE 的 GVSP 走入站 UDP）、"
+                        f"曝光时间超过了超时、或多台相机挤在同一条链路上带宽不够")
+
+    def process(self, ctx, inputs):
+        # 硬触发来图驱动的这一次运行：帧已经由守帧线程取到、随触发一起送来了，不要再去抓
+        img = (getattr(getattr(ctx, "trigger", None), "frames", None) or {}).get(self.id)
         if img is None:
-            mode = str(self.get("trigger_mode"))
-            why = ("相机多半停在触发模式等信号——先把触发模式改成 off 自由采集试一次"
-                   if mode == "keep" else
-                   f"触发模式是 {mode}，确认触发信号真的到了相机")
-            raise NodeError(f"相机 {cam.name!r}：{self.get('timeout_s')} 秒内没有取到图像。{why}；"
-                            f"也可能是防火墙拦了图像流（GigE 的 GVSP 走入站 UDP）、"
-                            f"曝光时间超过了超时、或多台相机挤在同一条链路上带宽不够")
+            img = self._grab(ctx)
         self._full = img
         out, rect = apply_roi(self, img, ctx)
         return {"image": out, "frame_id": img.frame_id, "roi": rect}

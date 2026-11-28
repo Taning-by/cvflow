@@ -23,7 +23,7 @@ from typing import Any, Callable
 from .base import CommDevice, CommError, Peer
 from .modbus_client import (ModbusClient, ModbusException, RtuTransport, TcpTransport,
                             MAX_READ_BITS, MAX_READ_WORDS, MAX_WRITE_BITS, MAX_WRITE_WORDS)
-from .modbus_map import (AREA_INFO, DataPoint, DataPointTable, MapError, PointValue,
+from .modbus_map import (AREA_INFO, DataPoint, DataPointTable, MapError, PointValue, ReadBlock,
                          decode_value, encode_value)
 
 log = logging.getLogger("cvflow.comm")
@@ -157,6 +157,15 @@ class _PointHost:
             for pv in self.values.values():
                 if pv.valid:
                     pv.stale, pv.error = True, reason
+
+    def _fail_points(self, points: list[DataPoint], reason: str) -> None:
+        """只让这几个点失效（从站拒绝了它们所在的那次请求），别的点照常。"""
+        with self._point_lock:
+            for p in points:
+                pv = self.values.setdefault(p.name, PointValue())
+                if pv.valid:
+                    pv.stale = True
+                pv.error = reason
 
     # ---- 子类实现 ----
     def read_point(self, name: str) -> Any:
@@ -553,6 +562,9 @@ class ModbusTcpServerDevice(CommDevice, _RegisterWatcher, _PointHost):
 class _ModbusClientBase(CommDevice, _RegisterWatcher, _PointHost):
     """Modbus 主站的公共部分：连接循环、数据点轮询、兼容旧的监视窗口。"""
 
+    #: 被从站拒绝的那一段，隔多久再试一次
+    REJECT_RETRY_S = 2.0
+
     role = "master"
     byte_stream = False
     supports_registers = True
@@ -566,6 +578,11 @@ class _ModbusClientBase(CommDevice, _RegisterWatcher, _PointHost):
         self._stop = threading.Event()
         self._last: list[int] | None = None        # 旧的监视窗口基线
         self._next_poll: dict[str, float] = {}
+        #: 被从站拒绝的轮询请求：键 → 原因。链路是好的，只是这几段地址从站不认，
+        #: 所以不断线，隔 REJECT_RETRY_S 再试（PLC 程序改好之后能自己恢复）。
+        self._rejected: dict[str, str] = {}
+        #: 合并读被拒绝过的块：之后按数据点逐个读（合并时顺手读的空洞，有的 PLC 不认）
+        self._no_merge: set[str] = set()
 
     # ---- 子类提供传输 ----
     def _make_transport(self):
@@ -682,6 +699,8 @@ class _ModbusClientBase(CommDevice, _RegisterWatcher, _PointHost):
         self._close()
         self.invalidate_points()
         self._last = None
+        self._rejected.clear()
+        self._no_merge.clear()
         self._set_connected(False, "已关闭")
 
     def _send_bytes(self, data: bytes, peer: Peer | None = None) -> None:
@@ -696,6 +715,9 @@ class _ModbusClientBase(CommDevice, _RegisterWatcher, _PointHost):
                 did = self._poll_points()
                 did = self._poll_legacy_window(legacy_poll) or did
                 self._set_connected(True)       # 基线建立之后才显示"已连接"，避免漏掉首次变化
+                if self._rejected and not self.last_error:
+                    # 刚连上那一下会清掉错误栏；被拒绝的那几段还在，得继续挂在设备上
+                    self.last_error = next(iter(self._rejected.values()))
                 if not did:
                     self._stop.wait(0.02)
             except Exception as e:
@@ -705,14 +727,44 @@ class _ModbusClientBase(CommDevice, _RegisterWatcher, _PointHost):
                 self.invalidate_points(str(e))
                 self._last = None
                 self._next_poll.clear()
+                self._rejected.clear()
                 self._close()
                 if not self.auto_reconnect:
                     return
                 self._stop.wait(self.reconnect_interval)
 
+    def _reject(self, key: str, reason: str) -> None:
+        """记下一段被从站拒绝的轮询。
+
+        异常响应说明链路通、从站在应答，只是不认这段地址——**不是断线**。以前这里会把整台设备
+        判成"未连接"并反复重连，一个填错的地址就让所有数据点、握手一起作废，现场看到的是
+        "ping 得通但就是连不上"。现在只让这一段失效，别的照常轮询，并隔一会儿再试。
+        """
+        self._next_poll[key] = time.monotonic() + self.REJECT_RETRY_S
+        if self._rejected.get(key) != reason:
+            self._rejected[key] = reason
+            self._error(reason)                 # 同一条原因只报一次，不刷屏
+
+    def _accept(self, key: str) -> None:
+        """这一段读通了：如果之前被拒绝过，把挂在设备上的那条错误撤掉。"""
+        if self._rejected.pop(key, None) is not None:
+            self.last_error = next(iter(self._rejected.values()), "")
+
+    def _poll_blocks(self) -> list:
+        """这一轮要读的块。合并读被拒绝过的块拆成逐点读。"""
+        out = []
+        for block in self.points.read_blocks(only_polled=True):
+            key = f"{block.area}:{block.address}:{block.count}"
+            if key in self._no_merge and len(block.points) > 1:
+                out.extend(ReadBlock(area=block.area, address=int(p.address), count=p.words, points=[(p, 0)])
+                           for p, _ in block.points)
+            else:
+                out.append(block)
+        return out
+
     def _poll_points(self) -> bool:
         """到点的数据点按块合并后读一次。返回这一轮有没有真的发请求。"""
-        blocks = self.points.read_blocks(only_polled=True)
+        blocks = self._poll_blocks()
         if not blocks:
             return False
         now = time.monotonic()
@@ -724,7 +776,22 @@ class _ModbusClientBase(CommDevice, _RegisterWatcher, _PointHost):
             if now < self._next_poll.get(key, 0.0):
                 continue
             self._next_poll[key] = now + max(0.005, due)
-            words = self.read_area(block.area, block.address, block.count)
+            try:
+                words = self.read_area(block.area, block.address, block.count)
+            except ModbusException as e:
+                did = True
+                names = "、".join(p.name for p, _ in block.points)
+                if len(block.points) > 1:
+                    # 合并读会顺手读到几个点之间的空洞；空洞在 PLC 里不存在时整块被拒，
+                    # 而每个点单独读可能都是好的——下一轮起拆开读，谁有问题一目了然
+                    self._no_merge.add(key)
+                    self._next_poll.pop(key, None)
+                    log.info("%s：合并读数据点 %s 被从站拒绝，改为逐个读取（%s）", self.name, names, e)
+                    continue
+                self._fail_points([p for p, _ in block.points], str(e))
+                self._reject(key, f"数据点 {names} 被从站拒绝：{e}")
+                continue
+            self._accept(key)
             self.stats["rx"] += 1
             self.last_rx = time.time()
             did = True
@@ -748,7 +815,15 @@ class _ModbusClientBase(CommDevice, _RegisterWatcher, _PointHost):
             return False
         self._next_poll["__legacy__"] = now + interval
         addr = self.cfg_int("watch_address", 0)
-        regs = self.read_area("holding", addr, count)
+        try:
+            regs = self.read_area("holding", addr, count)
+        except ModbusException as e:
+            self._last = None
+            self._reject("__legacy__",
+                         f"监视窗口（设备设置里的“监视起始地址 {addr}、监视字数 {count}”）被从站拒绝：{e}。"
+                         f"只用数据点、不按寄存器地址触发的话，把“监视字数”改成 0 即可")
+            return True
+        self._accept("__legacy__")
         self.stats["rx"] += 1
         self.last_rx = time.time()
         if self._last is not None:
@@ -757,6 +832,25 @@ class _ModbusClientBase(CommDevice, _RegisterWatcher, _PointHost):
                     self._notify_reg(addr + i, o, n)
         self._last = list(regs)
         return True
+
+    # ---- 连接测试 ----
+    def _probe(self) -> str:
+        """真读一次：有可读的数据点就读第一个，没有就读监视起始地址那一个保持寄存器。"""
+        probe = next((p for p in self.points if p.enabled and p.reads), None)
+        if probe is not None:
+            return f"数据点 {probe.name}（{probe.reference}）= {self.read_point(probe.name)}"
+        addr = self.cfg_int("watch_address", 0)
+        return f"保持寄存器 {addr} = {self.read_area('holding', addr, 1)[0]}"
+
+    def _probe_rejected(self, e: ModbusException) -> str:
+        """探测被从站拒绝时的说明：链路没问题，问题在探测读的那个地址。"""
+        probe = next((p for p in self.points if p.enabled and p.reads), None)
+        if probe is not None:
+            what = f"探测读的是第一个可读数据点 {probe.name}"
+        else:
+            what = ("还没有可读的数据点，探测读的是设备设置里“监视起始地址”那一个保持寄存器；"
+                    "PLC 没有开放这个地址时，先按 PLC 实际的地址建一个数据点再测")
+        return f"{self.peer_text()} 已连接但请求被拒绝（网络和站号都没问题）：{e}。{what}"
 
     def info(self):
         d = super().info()
@@ -779,8 +873,10 @@ class ModbusTcpClientDevice(_ModbusClientBase):
         ("port", "int", "端口", 502, ""),
         ("unit_id", "int", "从站站号", 1, ""),
         ("poll_ms", "int", "监视窗口轮询间隔（毫秒）", 50, "0 关闭；数据点有各自的轮询周期"),
-        ("watch_address", "int", "监视起始地址", 0, "兼容老方案的按地址触发；0 字时关闭"),
-        ("watch_count", "int", "监视字数", 8, "0 表示不用监视窗口，只用数据点"),
+        ("watch_address", "int", "监视起始地址", 0,
+         "按寄存器地址触发的老方案才用；还没建数据点时，“测试连接”也读这个地址"),
+        ("watch_count", "int", "监视字数", 0,
+         "0 表示不用监视窗口，只用数据点（推荐）。大于 0 时会一直轮询“监视起始地址”起的这么多个保持寄存器"),
         ("read_retries", "int", "读重试次数", 1, "读超时后重试几次"),
         ("write_retries", "int", "写重试次数", 0,
          "默认 0：一次写可能对应一个物理动作，超时后盲目重发会重复执行"),
@@ -798,18 +894,11 @@ class ModbusTcpClientDevice(_ModbusClientBase):
     def test_connection(self) -> tuple[bool, str]:
         t0 = time.perf_counter()
         try:
-            addr = self.cfg_int("watch_address", 0)
-            probe = next((p for p in self.points if p.reads), None)
-            if probe is not None:
-                v = self.read_point(probe.name)
-                what = f"数据点 {probe.name}（{probe.reference}）= {v}"
-            else:
-                v = self.read_area("holding", addr, 1)[0]
-                what = f"保持寄存器 {addr} = {v}"
+            what = self._probe()
             return True, (f"{self.peer_text()} 可用，{what}，"
                           f"耗时 {(time.perf_counter() - t0) * 1000:.0f} ms")
         except ModbusException as e:
-            return False, f"{self.peer_text()} 已连接但请求被拒绝：{e}"
+            return False, self._probe_rejected(e)
         except Exception as e:
             self._close()
             return False, f"{self.peer_text()} 连接失败：{e}"
@@ -850,16 +939,10 @@ class ModbusRtuClientDevice(_ModbusClientBase):
         # 直接试一次真实请求；端口枚举只在失败时作为提示（见 serial_port._port_hint）
         t0 = time.perf_counter()
         try:
-            probe = next((p for p in self.points if p.reads), None)
-            if probe is not None:
-                v = self.read_point(probe.name)
-                what = f"数据点 {probe.name}（{probe.reference}）= {v}"
-            else:
-                v = self.read_area("holding", self.cfg_int("watch_address", 0), 1)[0]
-                what = f"保持寄存器 {self.cfg_int('watch_address', 0)} = {v}"
+            what = self._probe()
             return True, f"{self.peer_text()} 可用，{what}，耗时 {(time.perf_counter() - t0) * 1000:.0f} ms"
         except ModbusException as e:
-            return False, f"{self.peer_text()} 已连接但请求被拒绝：{e}"
+            return False, self._probe_rejected(e)
         except Exception as e:
             self._close()
             from .serial_port import _port_hint
