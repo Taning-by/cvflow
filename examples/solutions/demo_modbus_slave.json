@@ -262,11 +262,7 @@
             "mode": "next",
             "index": 0,
             "loop": true,
-            "grayscale": false,
-            "roi_enabled": false,
-            "roi_w": 628,
-            "roi_h": 768,
-            "roi": null
+            "grayscale": false
           }
         },
         {

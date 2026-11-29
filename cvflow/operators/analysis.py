@@ -1,8 +1,8 @@
 """Measurement and inspection operators: blobs, contours, template matching,
 edge caliper, circle finding, intensity statistics, QR codes.
 
-这些节点都在**整张送进来的图**上算，自己不带 ROI。要限定区域，在前面接一个「裁剪 ROI」节点
-（或在采集节点上开「固定 ROI 裁剪」）。坐标约定和全软件一致（见 ``Image.origin``）：
+这些节点都在**整张送进来的图**上算，自己不带 ROI。要限定区域，在前面接一个「裁剪 ROI」节点。
+坐标约定和全软件一致（见 ``Image.origin``）：
 叠加层画在送进来的那张图上，面板上显示的就是它；输出的坐标（中心、框、边缘位置、轮廓点）
 换回**原始帧**坐标——上游裁过也照样是整帧里的位置，给 PLC / 执行机构的不会错。
 """

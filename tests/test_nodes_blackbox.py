@@ -58,6 +58,79 @@ def test_source_image_folder_modes(tmp_path):
     assert nr.outputs["index"] == 2 and nr.outputs["path"].endswith("i2.png") and nr.outputs["image"].data.max() == 100
     nr = run_ok(reg, "source.image_folder", values={"directory": str(tmp_path), "mode": "random"})
     assert 0 <= nr.outputs["index"] <= 2
+
+
+def test_source_nodes_do_not_crop():
+    """裁剪只归「裁剪 ROI」节点：相机 / 图像文件 / 图像文件夹不带 ROI 参数，也没有 roi 输出口。"""
+    for type_id in ("source.image_file", "source.image_folder", "source.camera"):
+        cls = reg.get(type_id)
+        assert not [p.name for p in cls.params if p.name.startswith("roi")], type_id
+        assert "roi" not in [p.name for p in cls.outputs], type_id
+
+
+def _old_source(node_id, path, pos, enabled, name=None):
+    """老方案里图像文件节点存下来的样子（那时采集节点自己带「固定 ROI 裁剪」）。"""
+    d = {"id": node_id, "type": "source.image_file", "position": list(pos),
+         "values": {"path": str(path), "roi_enabled": enabled, "roi_w": 41, "roi_h": 41,
+                    "roi": {"x": 20, "y": 80, "w": 41, "h": 41}}}
+    if name:
+        d["name"] = name
+    return d
+
+
+def test_source_old_solution_with_roi_crop_gets_a_crop_node(tmp_path):
+    """老方案里采集节点开着固定 ROI 裁剪：读进来时在它后面补一个「裁剪 ROI」节点，下游收到的图和以前一模一样。"""
+    from cvflow.core import Graph
+    from cvflow.core.engine import Engine
+    p = tmp_path / "a.png"
+    cv2.imwrite(str(p), squares_bgr().data)
+    old = {"name": "main",
+           "nodes": [_old_source("src", p, (40, 60), True, name="相机1"),
+                     {"id": "blob", "type": "analysis.blob", "position": [250, 60], "values": {"min_area": 10}}],
+           "links": [{"src": ["src", "image"], "dst": ["blob", "image"]}]}
+    g = Graph.from_dict(old, reg)
+    assert list(g.nodes) == ["src", "src_roi", "blob"]
+    crop = g.nodes["src_roi"]
+    assert crop.type_id == "preprocess.crop" and crop.name == "相机1 裁剪"
+    assert (crop.get("roi_w"), crop.get("roi_h")) == (41, 41) and crop.rect("roi") == Rect(20, 80, 41, 41)
+    assert sorted(l.id for l in g.links) == ["src.image->src_roi.image", "src_roi.image->blob.image"]
+    # 新节点放在采集节点右边一列，原来在右边的节点让出一列
+    assert g.nodes["src"].position == [40, 60] and crop.position == [250, 60] and g.nodes["blob"].position == [460, 60]
+
+    r = Engine(g).run()
+    assert r.node_results["src"].outputs["image"].data.shape[:2] == (200, 200)          # 采集节点出的是整张图
+    small = r.node_results["src_roi"].outputs["image"]
+    assert small.data.shape[:2] == (41, 41) and small.meta["roi"] == [20, 80, 41, 41] and small.data.min() == 255
+    assert r.node_results["blob"].origin == (20, 80)                                    # Blob 收到的还是那块小图
+
+    again = Graph.from_dict(g.to_dict(), reg)                                           # 存过一次之后就是普通方案，不会再补
+    assert list(again.nodes) == ["src", "src_roi", "blob"] and len(again.links) == 2
+    assert old["nodes"][0]["position"] == [40, 60] and len(old["links"]) == 1          # 传进来的 dict 不被改动
+
+
+def test_source_old_solution_rewires_roi_links_and_leaves_uncropped_sources_alone(tmp_path):
+    from cvflow.core import Graph
+    p = tmp_path / "a.png"
+    cv2.imwrite(str(p), squares_bgr().data)
+    crop_vals = {"roi_w": 10, "roi_h": 10}
+    old = {"name": "main",
+           "nodes": [_old_source("a", p, (40, 60), True),                    # 开着裁剪
+                     _old_source("b", p, (46, 220), False),                  # 同一列，没开裁剪
+                     {"id": "left", "type": "preprocess.crop", "position": [-200, 60], "values": crop_vals},
+                     {"id": "ca", "type": "preprocess.crop", "position": [250, 60], "values": crop_vals},
+                     {"id": "cb", "type": "preprocess.crop", "position": [250, 220], "values": crop_vals}],
+           "links": [{"src": ["a", "image"], "dst": ["ca", "image"]}, {"src": ["a", "roi"], "dst": ["ca", "roi"]},
+                     {"src": ["b", "image"], "dst": ["cb", "image"]}, {"src": ["b", "roi"], "dst": ["cb", "roi"]}]}
+    g = Graph.from_dict(old, reg)
+    assert set(g.nodes) == {"a", "a_roi", "b", "left", "ca", "cb"}            # 没开裁剪的 b 后面不补节点
+    assert g.nodes["a_roi"].name == "裁剪 ROI"
+    links = sorted(l.id for l in g.links)
+    assert "a_roi.image->ca.image" in links and "a_roi.roi->ca.roi" in links and "a.image->a_roi.image" in links
+    assert "b.image->cb.image" in links
+    assert not [l for l in links if l.startswith(("a.roi", "b.roi"))]        # 采集节点已经没有 roi 口，b 的那根线丢掉，方案照常打开
+    assert g.nodes["left"].position == [-200, 60] and g.nodes["b"].position == [46, 220]   # 左边和同一列的不动
+    assert g.nodes["a_roi"].position == [250, 60]
+    assert g.nodes["ca"].position == [460, 60] and g.nodes["cb"].position == [460, 220]    # 右边的整体右移一列
     nr, _, _ = run_node(reg, "source.image_folder", values={"directory": str(tmp_path / "none")})
     assert nr.status == NodeStatus.ERROR
 
@@ -162,7 +235,7 @@ def test_preprocess_resize_scale_and_size():
 
 
 def test_preprocess_crop_param_input_and_errors():
-    """「裁剪 ROI」节点和采集节点的固定 ROI 是同一套：尺寸由宽/高参数定，框只定位置，输出尺寸严格等于宽×高。"""
+    """「裁剪 ROI」节点：尺寸由宽/高参数定，框只定位置，输出尺寸严格等于宽×高。"""
     img = squares_bgr()
     vals = {"roi_w": 41, "roi_h": 41, "roi": {"x": 20, "y": 80, "w": 41, "h": 41}}
     o = run_ok(reg, "preprocess.crop", {"image": img}, vals).outputs
@@ -185,9 +258,9 @@ def test_preprocess_crop_param_input_and_errors():
 
 
 def test_preprocess_crop_chains_keep_original_frame_origin():
-    """采集节点裁过一次、「裁剪 ROI」再裁一次：meta 里的原点累加，始终相对最原始那帧。"""
+    """连着裁两次：meta 里的原点累加，始终相对最原始那帧。"""
     full = squares_bgr()
-    first = Image(full.data[50:150, 10:110].copy(), meta={"roi": [10, 50, 100, 100]})     # 相当于采集节点裁出来的
+    first = Image(full.data[50:150, 10:110].copy(), meta={"roi": [10, 50, 100, 100]})     # 相当于前一个「裁剪 ROI」裁出来的
     o = run_ok(reg, "preprocess.crop", {"image": first}, {"roi_w": 41, "roi_h": 41, "roi": {"x": 10, "y": 30, "w": 41, "h": 41}}).outputs
     assert o["image"].meta["roi"] == [20, 80, 41, 41] and o["roi"] == Rect(20, 80, 41, 41) and o["offset"] == Point(20, 80)
     assert o["image"].data.min() == 255                                                   # 正好是左边那个白方块
@@ -383,7 +456,7 @@ def test_analysis_circle_fit_and_hough_accuracy():
 
 
 def test_analysis_outputs_are_original_frame_coordinates_when_input_was_cropped():
-    """上游（采集节点 /「裁剪 ROI」）裁过的小图带着原点：Blob、轮廓、二维码输出的坐标都换回整帧，叠加层仍在小图坐标里。"""
+    """上游「裁剪 ROI」裁过的小图带着原点：Blob、轮廓、二维码输出的坐标都换回整帧，叠加层仍在小图坐标里。"""
     full = squares_gray()
     sub = Image(full.data[60:140, 10:130].copy(), meta={"roi": [10, 60, 120, 80]})     # 含左边两个方块
     nr = run_ok(reg, "analysis.blob", {"image": sub}, {"min_area": 100, "sort": "left_to_right"})
@@ -822,7 +895,7 @@ def _traj_canvas(values: dict, w: int, h: int, meta: dict | None = None):
 
 
 def test_traj_has_no_crop_roi_of_its_own():
-    """裁剪只在采集节点 /「裁剪 ROI」节点上做一次；轨迹节点不再带"裁剪区 ROI"，老方案里的这个参数读进来会被忽略。"""
+    """裁剪只在「裁剪 ROI」节点上做；轨迹节点不再带"裁剪区 ROI"，老方案里的这个参数读进来会被忽略。"""
     node = reg.create("dl.onnx_trajectory")
     assert all(p.kind != "rect" for p in node.params)
     old = reg.node_from_dict({"id": "t", "type": "dl.onnx_trajectory",

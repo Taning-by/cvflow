@@ -345,7 +345,6 @@ CHOICES = {
     "op.subtract": "相减", "op.absdiff": "绝对差",
     "op.erode": "腐蚀", "op.dilate": "膨胀", "op.open": "开运算", "op.close": "闭运算",
     "op.gradient": "形态学梯度", "op.tophat": "顶帽", "op.blackhat": "黑帽",
-    "param_group.keep": "不加载",
     "polarity.any": "不限", "polarity.bright": "亮", "polarity.dark": "暗",
     "polarity.dark_to_light": "由暗到亮", "polarity.light_to_dark": "由亮到暗",
     "provider.auto": "自动", "provider.cpu": "CPU", "provider.cuda": "CUDA（N 卡）",
@@ -363,7 +362,5 @@ CHOICES = {
     "trigger_mode.software": "软触发", "trigger_mode.hardware": "硬触发",
     "user_set.keep": "不加载", "user_set.Default": "出厂默认",
     "user_set.UserSet1": "用户集 1", "user_set.UserSet2": "用户集 2", "user_set.UserSet3": "用户集 3",
-    "wb_mode.keep": "沿用当前", "wb_mode.auto": "连续自动", "wb_mode.once": "打开时做一次",
-    "wb_mode.manual": "手动增益",
     "when.always": "总是", "when.ok_only": "仅 OK", "when.ng_only": "仅 NG",
 }

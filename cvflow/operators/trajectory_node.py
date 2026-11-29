@@ -3,8 +3,8 @@
 把 train/export_onnx.py 导出的模型接进流程：上游裁好的固定 ROI 小图 → 缩放到网络输入 → 推理 →
 20 点换回原始帧像素，画出折线与各点，输出点列表 / 有效性 / 置信度 / 轨迹长度。
 
-本节点**不自己裁剪**。裁剪只在一个地方做：采集节点（相机 / 图像文件 / 图像文件夹）的「固定 ROI 裁剪」，
-或者流程中间的「裁剪 ROI」节点。送到这里的图应该已经是模型输入尺寸；尺寸对不上会整图缩放并每次都提醒。
+本节点**不自己裁剪**。裁剪只在一个地方做：前面的「裁剪 ROI」节点。
+送到这里的图应该已经是模型输入尺寸；尺寸对不上会整图缩放并每次都提醒。
 
 坐标约定（见 ``Image.origin``）：裁剪位置记在图像的 meta 里，输出的点据此换算回**原始帧**坐标——
 PLC / 执行机构拿到的就是原始帧坐标；叠加层则画在送进来的小图上，面板上一眼能看出轨迹落得对不对。
@@ -75,12 +75,12 @@ class OnnxTrajectory(_OnnxBase):
             return
         w, h = self.get("width"), self.get("height")
         log.info("按 %s 配置：输入 %sx%s", os.path.basename(side), w, h)
-        # 裁剪不在本节点做：sidecar 里的 ROI 只用来告诉人该在采集节点 /「裁剪 ROI」节点上填什么
+        # 裁剪不在本节点做：sidecar 里的 ROI 只用来告诉人该在「裁剪 ROI」节点上填什么
         if d.get("roi"):
             x, y, rw, rh = d["roi"]
             if (int(x), int(y)) != (0, 0) or (int(rw), int(rh)) != (int(w), int(h)):
-                log.info("这个模型训练时裁的 ROI 是 x%s y%s %s×%s：请在采集节点上开「固定 ROI 裁剪」"
-                         "（或接「裁剪 ROI」节点），宽/高填 %s×%s，位置拖到 (%s, %s)", x, y, rw, rh, w, h, x, y)
+                log.info("这个模型训练时裁的 ROI 是 x%s y%s %s×%s：请在本节点前面接一个「裁剪 ROI」节点，"
+                         "宽/高填 %s×%s，位置拖到 (%s, %s)", x, y, rw, rh, w, h, x, y)
 
     # ---- 预处理：送进来的图直接缩放到模型要求的输入尺寸 ----
     def _to_canvas(self, img: Image):
@@ -91,7 +91,7 @@ class OnnxTrajectory(_OnnxBase):
             # 这条每次运行都要说。整图硬缩到模型输入尺寸，结果一定是错的，而且错得很像
             # "模型没读到 ROI"——只在日志里提醒一次的话，人翻不到，排查半天。
             warn = (f"图像 {img.width}×{img.height} 与模型输入 {w}×{h} 不一致，已整图缩放后推理，结果不可用。"
-                    f"请在上游采集节点打开「固定 ROI 裁剪」（或接一个「裁剪 ROI」节点）并把 ROI 宽/高填成 {w}/{h}"
+                    f"请在本节点前面接一个「裁剪 ROI」节点，并把 ROI 宽/高填成 {w}/{h}"
                     + ("；长宽比也变了" if abs(img.width / max(1, img.height) - w / max(1, h)) > 0.01 else ""))
             data = cv2.resize(data, (w, h), interpolation=cv2.INTER_AREA if w < img.width else cv2.INTER_LINEAR)
         # scale：网络输入 → 送进来这张图的换算比；origin：这张图在原始帧里的位置（没裁过就是 0,0）

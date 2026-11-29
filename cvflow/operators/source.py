@@ -18,7 +18,6 @@ from ..core import paths
 from ..core.node import TRIGGER_PORT, Node, NodeError, Param, Port
 from ..core.registry import register
 from ..core.types import DataType, Image
-from ._roi import apply_roi, roi_auto_enable, roi_params
 from ._util import odd  # noqa: F401  (re-export convenience)
 
 _IMG_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)"
@@ -43,21 +42,13 @@ class ImageFile(Node):
     triggerable = True        # 画布上带触发图标：可以只触发这一路
     color = "#2e7d32"
     inputs = [trigger_input()]
-    outputs = [Port("image", DataType.IMAGE), Port("path", DataType.STRING),
-               Port("roi", DataType.RECT, description="输出的图对应原图的哪一块；没开裁剪时就是整幅")]
+    outputs = [Port("image", DataType.IMAGE), Port("path", DataType.STRING)]
     params = [Param("path", "", "file", label="Path", filter=_IMG_FILTER),
-              Param("grayscale", False, "bool")] + roi_params()
+              Param("grayscale", False, "bool")]
 
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self._cache: tuple[str, float, bool, Image] | None = None
-        self._full: Image | None = None          # 裁剪前的整帧，界面上拖 ROI 框时用
-
-    def roi_reference_image(self):
-        return self._full
-
-    def on_param_changed(self, name, value):
-        roi_auto_enable(self, name, value)
 
     def process(self, ctx, inputs):
         path = paths.resolve(self.get("path"))
@@ -75,9 +66,7 @@ class ImageFile(Node):
                 raise NodeError(f"无法解码 {path}")
             img = Image(data=data, source=path)
             self._cache = (path, mtime, gray, img)
-        self._full = Image(img.data, frame_id=ctx.run_id, source=path)
-        out, rect = apply_roi(self, self._full, ctx)
-        return {"image": out, "path": path, "roi": rect}
+        return {"image": Image(img.data, frame_id=ctx.run_id, source=path), "path": path}
 
 
 @register
@@ -89,25 +78,17 @@ class ImageFolder(Node):
     description = "按顺序读文件夹里的图像，每次运行读一张。"
     color = "#2e7d32"
     inputs = [trigger_input()]
-    outputs = [Port("image", DataType.IMAGE), Port("path", DataType.STRING), Port("index", DataType.INT),
-               Port("roi", DataType.RECT, description="输出的图对应原图的哪一块；没开裁剪时就是整幅")]
+    outputs = [Port("image", DataType.IMAGE), Port("path", DataType.STRING), Port("index", DataType.INT)]
     params = [Param("directory", "", "dir"),
               Param("mode", "next", "enum", choices=["next", "fixed", "random"]),
               Param("index", 0, "int", min=0, description="Image index for 'fixed' mode"),
               Param("loop", True, "bool"),
-              Param("grayscale", False, "bool")] + roi_params()
+              Param("grayscale", False, "bool")]
 
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self._files: list[str] = []
         self._dir_key = None
-        self._full: Image | None = None          # 裁剪前的整帧，界面上拖 ROI 框时用
-
-    def roi_reference_image(self):
-        return self._full
-
-    def on_param_changed(self, name, value):
-        roi_auto_enable(self, name, value)
 
     def _scan(self):
         d = paths.resolve(self.get("directory"))
@@ -141,9 +122,7 @@ class ImageFolder(Node):
         if data is None:
             raise NodeError(f"无法解码 {path}")
         ctx.log(f"{os.path.basename(path)} ({i + 1}/{n})", "debug")
-        self._full = Image(data, frame_id=ctx.run_id, source=path)
-        out, rect = apply_roi(self, self._full, ctx)
-        return {"image": out, "path": path, "index": i, "roi": rect}
+        return {"image": Image(data, frame_id=ctx.run_id, source=path), "path": path, "index": i}
 
 
 @register
@@ -154,10 +133,10 @@ class CameraSource(Node):
     triggerable = True        # 画布上带触发图标：可以只触发这一路
     color = "#2e7d32"
     inputs = [trigger_input()]
-    outputs = [Port("image", DataType.IMAGE), Port("frame_id", DataType.INT),
-               Port("roi", DataType.RECT, description="输出的图对应原图的哪一块；没开裁剪时就是整幅")]
-    #: 不是文件夹模拟的那几种，就是真相机——曝光/增益/白平衡/触发这些才有意义
+    outputs = [Port("image", DataType.IMAGE), Port("frame_id", DataType.INT)]
+    #: 不是文件夹模拟的那几种，就是真相机——曝光/增益/触发这些才有意义
     _REAL = "kind=opencv|hik|mindvision|genicam"
+    #: 走厂商 SDK 的那几种
     _VENDOR_SDK = "kind=hik|mindvision|genicam"
 
     params = [Param("camera", "cam0", "string", label="相机名", description="多个节点用同一个名字就是同一台相机"),
@@ -172,12 +151,11 @@ class CameraSource(Node):
                     choices=["keep", "Default", "UserSet1", "UserSet2", "UserSet3"],
                     label="相机用户集", visible_if="kind=hik|genicam",
                     description="打开相机时从相机 Flash 恢复一组参数，keep=不加载。之后仍按下面的曝光、增益、触发设置"),
-              Param("param_group", "keep", "enum", choices=["keep", "A", "B", "C", "D"],
-                    label="参数组", visible_if="kind=mindvision",
-                    description="打开相机时加载迈德威视参数存档里的某一组（厂商软件设置页底部的 A/B/C/D）。keep=不加载，彩色相机可能偏色"),
-              Param("param_file", "", "file", label="参数文件", visible_if="kind=mindvision",
-                    filter="相机参数 (*.config *.ini);;所有文件 (*)",
-                    description="加载迈德威视厂商软件导出的参数文件，含白平衡、颜色矩阵、Gamma 等。和参数组都填时以文件为准"),
+              Param("param_file", "", "file", label="相机配置文件", visible_if="kind=mindvision",
+                    filter="相机配置 (*.config);;所有文件 (*)",
+                    description="迈德威视软件里调好的参数（白平衡、颜色、曝光、增益…）存成的 .config 文件，"
+                                "打开相机时整套加载。白平衡就从这里来，CVFlow 里不另外调。"
+                                "厂商软件自己的存档在它安装目录的 Camera\\Configs 文件夹里。留空=用相机上次的参数"),
               Param("trigger_mode", "keep", "enum", choices=["keep", "off", "software", "hardware"],
                     label="触发方式", visible_if=_REAL,
                     description="keep=沿用相机当前设置 off=自由采集 software=软触发 hardware=外部触发"),
@@ -191,13 +169,8 @@ class CameraSource(Node):
                     visible_if=_REAL, description="0 表示沿用相机当前曝光"),
               Param("gain", -1.0, "float", min=-1, max=100, label="增益", visible_if=_REAL,
                     description="-1 表示沿用相机当前增益"),
-              Param("wb_mode", "keep", "enum", choices=["keep", "auto", "once", "manual"],
-                    label="白平衡", visible_if=_REAL,
-                    description="keep=沿用相机当前值 auto=连续自动 once=打开时做一次（画面里要有白色或灰色区域） manual=用下面的增益。黑白相机忽略"),
-              Param("wb_gain", "", "string", label="白平衡增益 R,G,B", advanced=True, visible_if=_REAL,
-                    description="手动白平衡的 R,G,B 倍数，如 1.0,1.0,1.6。厂商软件里显示的是 ×100 的值（160 → 1.6）"),
               Param("timeout_s", 2.0, "float", min=0.01, max=60, label="取图超时（秒）"),
-              Param("grayscale", False, "bool", label="转灰度")] + roi_params() + [
+              Param("grayscale", False, "bool", label="转灰度"),
               Param("cti", "", "file", label="GenTL 驱动 (.cti)", advanced=True, visible_if="kind=genicam"),
               Param("sdk_path", "", "dir", label="厂商 SDK 目录", advanced=True, visible_if=_VENDOR_SDK,
                     description="厂商 SDK 装在非默认位置时才填。迈德威视填 mvsdk.py 所在目录；"
@@ -208,17 +181,10 @@ class CameraSource(Node):
 
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
-        self._full: Image | None = None          # 裁剪前的整帧，界面上拖 ROI 框时用
         # 硬触发守帧（见 wait_frame / _grab）：守帧线程在跑时，相机只由它一个人取图
         self._listening = False
         self._waiter: queue.Queue | None = None  # 有一次运行正等着要帧时，守帧线程把帧交到这里
         self._waiter_lock = threading.Lock()
-
-    def roi_reference_image(self):
-        return self._full
-
-    def on_param_changed(self, name, value):
-        roi_auto_enable(self, name, value)
 
     def _config(self):
         src = self.get("source")
@@ -227,9 +193,7 @@ class CameraSource(Node):
         cfg = {"source": src, "grayscale": self.get("grayscale"), "loop": True, "backend": self.get("backend"),
                "user_set": self.get("user_set"),
                "trigger_mode": self.get("trigger_mode"), "trigger_source": self.get("trigger_source"),
-               "exposure_us": self.get("exposure_us"), "gain": self.get("gain"),
-               "param_group": self.get("param_group"),
-               "wb_mode": self.get("wb_mode"), "wb_gain": self.get("wb_gain")}
+               "exposure_us": self.get("exposure_us"), "gain": self.get("gain")}
         if self.get("param_file"):
             cfg["param_file"] = paths.resolve(self.get("param_file"))
         if self.get("cti"):
@@ -241,7 +205,8 @@ class CameraSource(Node):
         return cfg
 
     def setup(self, ctx=None):
-        cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config())
+        cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config(),
+                                           owner=(self.id, self.name))
         if not cam.is_open:                      # 已经开着就别再开一次：厂商 SDK 是独占的，重复打开会报"被占用"
             cam.open()
 
@@ -262,7 +227,8 @@ class CameraSource(Node):
         （运行模式下的手动运行、通信触发），这一帧就交给那次运行、这里返回 None——
         一帧只进一次流程，不会既交给它又另起一次运行。
         """
-        cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config())
+        cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config(),
+                                           owner=(self.id, self.name))
         img = cam.grab(timeout_s)
         if img is None:
             return None
@@ -297,7 +263,8 @@ class CameraSource(Node):
 
     def _grab(self, ctx):
         """流程主动去要一帧（手动运行、定时、通信触发）。"""
-        cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config())
+        cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config(),
+                                           owner=(self.id, self.name))
         mode = str(self.get("trigger_mode"))
         if self._listening:
             img = self._await_listener(float(self.get("timeout_s")))
@@ -329,9 +296,7 @@ class CameraSource(Node):
         img = (getattr(getattr(ctx, "trigger", None), "frames", None) or {}).get(self.id)
         if img is None:
             img = self._grab(ctx)
-        self._full = img
-        out, rect = apply_roi(self, img, ctx)
-        return {"image": out, "frame_id": img.frame_id, "roi": rect}
+        return {"image": img, "frame_id": img.frame_id}
 
 
 @register

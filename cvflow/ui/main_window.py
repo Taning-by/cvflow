@@ -1431,12 +1431,11 @@ class MainWindow(QMainWindow):
         node = g.nodes[node_id]
         r = self.runner
         res = r.last_result if r else None
-        # 采集节点开了裁剪之后输出的已经是裁好的小图，得拿裁剪**之前**的整帧来摆框
-        img = node.roi_reference_image() or self._input_image(node_id, res)
+        img = self._input_image(node_id, res)       # 框摆在送进这个节点的那张图上
         if img is None and res is None:
             self.run_once()
             res = self.runner.last_result if self.runner else None
-            img = node.roi_reference_image() or self._input_image(node_id, res)
+            img = self._input_image(node_id, res)
         if img is not None:
             self.image_view.set_image(img)
             self.image_view.set_overlays([])
@@ -1466,8 +1465,7 @@ class MainWindow(QMainWindow):
         node = g.nodes[node_id]
         rect = node.rect(param)
         r = self.runner
-        # 采集节点开了裁剪之后输出的是裁好的小图，框要显示在裁剪**之前**的整帧上（和摆框时用的是同一张）
-        img = node.roi_reference_image() or self._input_image(node_id, r.last_result if r else None)
+        img = self._input_image(node_id, r.last_result if r else None)   # 和摆框时用的是同一张
         if img is not None:
             self.image_view.set_image(img)
         # ROI 预览用 ROI 色（与品牌色分开，便于在各种图像上看清），不是算法叠加层

@@ -7,21 +7,27 @@
 SDK 里的 Python 封装是一个 ``mvsdk.py`` 文件，一般在 Demo\\Python 之类的目录下。
 找不到时可以用环境变量 ``MVSDK_PATH`` 指向它所在的目录，或在相机参数里填 ``sdk_path``。
 
-和海康那个后端一样，这里只做四件事：按序列号/名字/索引选中相机、加载厂商软件里存好的
-那套成像参数（白平衡这类不加载就会整幅偏色）、把曝光增益触发映射过去、
-把一帧转成 BGR 或灰度的 numpy 数组。
+和海康那个后端一样，这里只做四件事：按序列号/名字/索引选中相机、加载厂商软件存下来的
+配置文件、把曝光增益触发映射过去、把一帧转成 BGR 或灰度的 numpy 数组。
+
+颜色（白平衡、颜色矩阵、Gamma、饱和度…）不在这里调：在厂商软件里调好，存成 .config
+配置文件，打开相机时整套加载（相机参数 ``param_file``）。
 """
 from __future__ import annotations
 
+import logging
 import os
 import platform
 import sys
+import time
 from typing import Any
 
 import numpy as np
 
-from .base import Camera, CameraError, parse_wb_gain
+from .base import Camera, CameraError
 from .discovery import GigEDevice
+
+log = logging.getLogger("cvflow.camera")
 
 #: mvsdk.py 可能在的地方。装驱动时路径可选，各版本 Demo 的层级也不一致
 #: （实测有装在 Demo\Python\Advanced 下的），所以按「根目录 × 子路径」组合着找。
@@ -35,18 +41,71 @@ _SDK_ROOTS = [
 ]
 _SDK_SUBDIRS = ["", "Demo/Python/Advanced", "Demo/Python/Basic", "Demo/Python", "Python"]
 
-#: 「相机配置参数存档」的分组，对应厂商软件相机设置页底部那排 A/B/C/D 单选。
-_PARAM_TEAMS = {"A": 0, "B": 1, "C": 2, "D": 3}
+#: 读回来的触发方式怎么念（见 MindVisionCamera.describe_state）
+_TRIGGER_MODES = {0: "连续采集", 1: "软触发", 2: "硬触发"}
+#: 等一帧等了这么久就在日志里说一声（见 _note_slow_grab）
+_SLOW_GRAB_S = 0.5
+_SLOW_GRAB_EVERY_S = 30.0
 
 
-def _call(mvsdk, name: str, *args) -> bool:
-    """调 SDK 里不一定存在的函数（各版本接口有出入），没有就当没调过。"""
+def _error_text(mvsdk, code: int) -> str:
+    """把 SDK 的错误码说成人话；这个版本的 SDK 给不出说明时只报错误码。"""
+    fn = getattr(mvsdk, "CameraGetErrorString", None)
+    if callable(fn):
+        try:
+            text = fn(code)
+            if isinstance(text, bytes):
+                try:
+                    text = text.decode("utf-8")
+                except UnicodeDecodeError:
+                    text = text.decode("gbk", "replace")
+            text = str(text or "").strip()
+            if text:
+                return f"{text}，错误码 {code}"
+        except Exception:                                  # pragma: no cover - 取决于 SDK 版本
+            pass
+    return f"错误码 {code}"
+
+
+def _failure(mvsdk, name: str, *args) -> str:
+    """调一个"设置类"的 SDK 函数：成功返回空串，失败返回原因。
+
+    两种失败方式都认：抛异常，或者把非 0 的错误码当返回值交回来。后一种不看返回值的话，
+    相机拒绝了这项设置我们也不知道——现象就是"设置了没反应，也不报错"。
+    """
     fn = getattr(mvsdk, name, None)
     if not callable(fn):
-        return False
-    fn(*args)
-    return True
+        return f"当前 SDK 版本没有 {name}"
+    try:
+        rc = fn(*args)
+    except Exception as e:
+        return str(e) or type(e).__name__
+    if isinstance(rc, int) and not isinstance(rc, bool) and rc != 0:
+        return _error_text(mvsdk, rc)
+    return ""
 
+
+def _read(mvsdk, name: str, *args):
+    """读一个状态量；这个版本的 SDK 没有这个函数、或者相机不支持，就返回 None。"""
+    fn = getattr(mvsdk, name, None)
+    if not callable(fn):
+        return None
+    try:
+        return fn(*args)
+    except Exception:
+        return None
+
+
+def _as_float(v) -> float | None:
+    try:
+        return float(getattr(v, "value", v))
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_int(v) -> int | None:
+    f = _as_float(v)
+    return None if f is None else int(f)
 
 
 def _sdk_dirs(extra: str = "") -> list[str]:
@@ -60,6 +119,7 @@ def _sdk_dirs(extra: str = "") -> list[str]:
             if os.path.isdir(d) and d not in out:
                 out.append(d)
     return out
+
 
 _sdk = None
 
@@ -154,6 +214,7 @@ class MindVisionCamera(Camera):
         self._h = None                    # 相机句柄
         self._buf = None                  # 对齐分配的输出缓冲，open 时一次分配
         self._mono = False
+        self._slow_told = 0.0             # 上一次提示"等图等得久"是什么时候
 
     # ---- 选相机 ----
     def _select(self, mvsdk, devs):
@@ -181,47 +242,47 @@ class MindVisionCamera(Camera):
         try:
             cap = mvsdk.CameraGetCapability(h)
             self._mono = bool(cap.sIspCapacity.bMonoSensor)
-            self._load_saved_params()
-            # 存档里也带输出格式，所以要放在加载之后设，免得被改回去
-            mvsdk.CameraSetIspOutFormat(
-                h, mvsdk.CAMERA_MEDIA_TYPE_MONO8 if self._mono else mvsdk.CAMERA_MEDIA_TYPE_BGR8)
+            loaded = self._load_param_file()
+            # 配置文件里也带输出格式，所以要放在加载之后设，免得被改回去
+            self._set("设置输出格式", "CameraSetIspOutFormat", h,
+                      mvsdk.CAMERA_MEDIA_TYPE_MONO8 if self._mono else mvsdk.CAMERA_MEDIA_TYPE_BGR8)
             # 输出缓冲按最大分辨率一次分配，之后每帧复用
             size = cap.sResolutionRange.iWidthMax * cap.sResolutionRange.iHeightMax * (1 if self._mono else 3)
             self._buf = mvsdk.CameraAlignMalloc(size, 16)
             self.apply_settings(self.config)
-            mvsdk.CameraPlay(h)
+            self._set("开始采集", "CameraPlay", h)
+            # 把相机实际用的那一套读回来写进日志：和厂商软件里的数一对，就知道配置文件加载上没有
+            log.info("迈德威视相机 %s 已打开（%s）。相机当前：%s", self.name,
+                     f"配置文件 {loaded}" if loaded else "没有指定配置文件，用的是相机上次的参数",
+                     self.describe_state())
         except Exception:
             self.close()
             raise
         self.is_open = True
 
-    def _load_saved_params(self) -> None:
-        """把厂商软件里调好的那套参数搬进来：白平衡、颜色矩阵、Gamma、饱和度、LUT…
+    def _set(self, what: str, name: str, *args) -> None:
+        """调一个设置类的 SDK 函数，相机不接受就报错，不让它悄悄过去。"""
+        why = _failure(self._sdk, name, *args)
+        if why:
+            raise CameraError(f"迈德威视：{what}失败（{why}）")
 
-        ``CameraInit(info, -1, -1)`` 只会按 SDK 自己的存档目录和上次的加载方式去找，
-        换个进程、换个用户、换台机器都可能对不上，于是相机就停在出厂的白平衡上——
-        现象就是整幅图偏色。所以这里显式再加载一次：
-        先按分组（对应厂商软件底部那排 A/B/C/D），再按文件（更具体，放后面好覆盖）。
+    def _load_param_file(self) -> str:
+        """加载厂商软件存下来的配置文件（.config），返回加载的路径；没指定就返回空串。
+
+        白平衡、颜色矩阵、Gamma、饱和度、曝光、增益…都在这个文件里，整套交给 SDK 自己读，
+        这里不解析也不改。厂商软件自己的存档就是这种文件，在它安装目录的 Camera\\Configs 下。
+        不指定时相机用的是 ``CameraInit(info, -1, -1)`` 带出来的"上次退出时的参数"。
         """
-        mvsdk, h = self._sdk, self._h
-        team = str(self.config.get("param_group", "keep") or "keep").strip().upper()
-        if team in _PARAM_TEAMS:
-            try:
-                mvsdk.CameraLoadParameter(h, _PARAM_TEAMS[team])
-            except Exception as e:
-                raise CameraError(
-                    f"迈德威视：加载参数组 {team} 失败（{e}）。这组可能还没存过——"
-                    f"在厂商软件里选中该组、点「保存」，或者改用参数文件") from e
         path = str(self.config.get("param_file", "") or "").strip()
         if not path:
-            return
+            return ""
         if not os.path.isfile(path):
-            raise CameraError(f"迈德威视：找不到参数文件 {path}（在厂商软件里用"
-                              f"「保存当前配置参数到指定文件」导出）")
-        try:
-            mvsdk.CameraReadParameterFromFile(h, path)
-        except Exception as e:
-            raise CameraError(f"迈德威视：读取参数文件 {path} 失败（{e}）") from e
+            raise CameraError(f"迈德威视：找不到配置文件 {path}")
+        why = _failure(self._sdk, "CameraReadParameterFromFile", self._h, path)
+        if why:
+            raise CameraError(f"迈德威视：加载配置文件 {path} 失败（{why}）。"
+                              f"文件要是厂商软件给这个型号的相机存的")
+        return path
 
     def close(self) -> None:
         mvsdk, h, buf = self._sdk, self._h, self._buf
@@ -244,6 +305,7 @@ class MindVisionCamera(Camera):
         mvsdk, h = self._sdk, self._h
         if h is None:
             return None
+        t0 = time.perf_counter()
         try:
             raw, head = mvsdk.CameraGetImageBuffer(h, int(timeout_s * 1000))
         except Exception as e:
@@ -251,10 +313,14 @@ class MindVisionCamera(Camera):
             if code is not None and code == getattr(mvsdk, "CAMERA_STATUS_TIME_OUT", -12):
                 return None                                # 超时按"这一轮没图"处理，交给上层
             raise CameraError(f"迈德威视：取图失败（{e}）") from e
+        t1 = time.perf_counter()
         try:
-            mvsdk.CameraImageProcess(h, raw, self._buf, head)
+            why = _failure(mvsdk, "CameraImageProcess", h, raw, self._buf, head)
         finally:
             mvsdk.CameraReleaseImageBuffer(h, raw)
+        if why:                                            # 颜色处理没做成，缓冲里不是这一帧，不能当图用
+            raise CameraError(f"迈德威视：图像处理失败（{why}）")
+        self._note_slow_grab(t1 - t0, time.perf_counter() - t1)
         # Windows 下 SDK 输出的是自下而上的位图，不翻转的话整幅图是倒的
         if platform.system() == "Windows":
             mvsdk.CameraFlipFrameBuffer(self._buf, head, 1)
@@ -280,49 +346,67 @@ class MindVisionCamera(Camera):
         mode = cfg.get("trigger_mode", "keep")
         if mode != "keep":
             # 0=连续采集 1=软触发 2=硬触发
-            mvsdk.CameraSetTriggerMode(h, {"off": 0, "software": 1, "hardware": 2}[mode])
+            self._set("设置触发方式", "CameraSetTriggerMode", h, {"off": 0, "software": 1, "hardware": 2}[mode])
         exp = cfg.get("exposure_us")
         if exp not in (None, "", 0, 0.0):
-            mvsdk.CameraSetAeState(h, 0)                   # 先关自动曝光，否则设了也会被改回去
-            mvsdk.CameraSetExposureTime(h, float(exp))
+            self._set("关闭自动曝光", "CameraSetAeState", h, 0)   # 先关自动曝光，否则设了也会被改回去
+            self._set("设置曝光时间", "CameraSetExposureTime", h, float(exp))
         gain = cfg.get("gain")
         if gain not in (None, "") and float(gain) >= 0:
-            mvsdk.CameraSetAeState(h, 0)
-            setter = getattr(mvsdk, "CameraSetAnalogGainX", None)
-            if callable(setter):
-                setter(h, float(gain))                     # 新版本按倍数
+            self._set("关闭自动曝光", "CameraSetAeState", h, 0)
+            if callable(getattr(mvsdk, "CameraSetAnalogGainX", None)):
+                self._set("设置增益", "CameraSetAnalogGainX", h, float(gain))     # 新版本按倍数
             else:                                          # pragma: no cover - 老版本按档位
-                mvsdk.CameraSetAnalogGain(h, int(gain))
-        self.apply_white_balance(cfg)
+                self._set("设置增益", "CameraSetAnalogGain", h, int(gain))
 
-    def apply_white_balance(self, cfg: dict[str, Any]) -> None:
-        """白平衡。基类那套 GenICam 特性名迈德威视不认，换成它自己的函数。
-
-        黑白相机没有白平衡这回事，直接跳过。
-        """
+    def describe_state(self) -> str:
+        """相机此刻实际用的设置，从相机读回来拼成一句话；读不出来的项略过。"""
         mvsdk, h = self._sdk, self._h
-        mode = str(cfg.get("wb_mode") or "keep").strip().lower()
-        if mode == "keep" or self._mono:
+        if h is None:
+            return "相机没有打开"
+        parts = []
+        trig = _as_int(_read(mvsdk, "CameraGetTriggerMode", h))
+        if trig is not None:
+            parts.append("触发=" + _TRIGGER_MODES.get(trig, str(trig)))
+        exp = _as_float(_read(mvsdk, "CameraGetExposureTime", h))
+        if exp is not None:
+            auto = _as_int(_read(mvsdk, "CameraGetAeState", h))
+            parts.append(f"曝光={exp / 1000:g} 毫秒" + ("（自动曝光）" if auto else ""))
+        gain = _as_float(_read(mvsdk, "CameraGetAnalogGainX", h))
+        if gain is not None:
+            parts.append(f"增益={gain:g} 倍")
+        if not self._mono:
+            # 原样报 SDK 给的数，不换算，方便和厂商软件里的数直接对
+            try:
+                rgb = [_as_int(v) for v in _read(mvsdk, "CameraGetGain", h)]
+            except TypeError:
+                rgb = []
+            if len(rgb) == 3 and None not in rgb:
+                parts.append("R/G/B 增益=" + "/".join(str(v) for v in rgb))
+        return "；".join(parts) or "这个版本的 SDK 读不出相机状态"
+
+    def _note_slow_grab(self, wait_s: float, process_s: float) -> None:
+        """等一帧等得久就在日志里说清耗在哪。等硬触发信号本来就要等，不算。"""
+        if wait_s + process_s < _SLOW_GRAB_S:
             return
-        if mode == "auto":
-            _call(mvsdk, "CameraSetWbMode", h, True)
+        now = time.monotonic()
+        if self._slow_told and now - self._slow_told < _SLOW_GRAB_EVERY_S:
+            return                                         # 每帧都慢的话每帧报一条会刷屏
+        mvsdk, h = self._sdk, self._h
+        if _as_int(_read(mvsdk, "CameraGetTriggerMode", h)) == 2:
             return
-        _call(mvsdk, "CameraSetWbMode", h, False)          # 不关自动，设完下一帧就被算回去
-        if mode == "once":
-            # 画面里得有白面或灰面，不然算出来的增益是歪的
-            _call(mvsdk, "CameraSetOnceWB", h)
-            return
-        gains = parse_wb_gain(cfg.get("wb_gain"))
-        if gains is None:
-            raise CameraError("迈德威视：白平衡选了手动，但没填增益（形如 1.0,1.0,1.6）")
-        scaled = tuple(round(v * 100) for v in gains)      # SDK 收的是 ×100 的整数刻度
-        if not _call(mvsdk, "CameraSetGain", h, *scaled):  # pragma: no cover - 老版本没有
-            raise CameraError("迈德威视：当前 SDK 版本没有 CameraSetGain，手动白平衡用不了")
+        self._slow_told = now
+        exp = _as_float(_read(mvsdk, "CameraGetExposureTime", h))
+        ae = _read(mvsdk, "CameraGetAeState", h)
+        exp_text = "" if exp is None else (f"，当前曝光 {exp / 1000:g} 毫秒"
+                                           + ("（自动曝光开着）" if ae is not None and _as_int(ae) else ""))
+        log.info("迈德威视相机 %s：这一帧等相机出图用了 %.0f 毫秒，电脑端颜色处理用了 %.0f 毫秒%s。"
+                 "等出图久是相机那一头慢：曝光太长，或者相机在等触发信号",
+                 self.name, wait_s * 1000, process_s * 1000, exp_text)
 
     def software_trigger(self) -> None:
-        mvsdk, h = self._sdk, self._h
-        if h is not None:
-            mvsdk.CameraSoftTrigger(h)
+        if self._h is not None:
+            self._set("软触发", "CameraSoftTrigger", self._h)
 
     def test_connection(self) -> tuple[bool, str]:
         try:

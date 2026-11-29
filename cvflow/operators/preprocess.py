@@ -162,10 +162,9 @@ class Resize(Node):
 
 @register
 class Crop(Node):
-    """固定尺寸的裁剪，和采集节点上的「固定 ROI 裁剪」是同一套：填 ROI 宽/高，在图上「放置」框。
+    """固定尺寸的裁剪：填 ROI 宽/高，在图上「放置」框。全软件只有这一个节点做裁剪。
 
-    采集节点上开裁剪适合"一路相机一块固定区域"；中间多了预处理、或者同一帧要裁几块各走各的模型时，
-    就用这个节点。两边裁法、参数、摆框方式和坐标约定完全一样（见 ``_roi``）：
+    同一帧要裁几块各走各的模型，就接几个本节点。裁法和坐标约定见 ``_roi``：
     输出的小图记着自己是原始帧的哪一块，下游深度学习节点输出的点照样是原始帧坐标。
     """
 
@@ -180,7 +179,7 @@ class Crop(Node):
     outputs = [Port("image", DataType.IMAGE),
                Port("offset", DataType.POINT, description="裁出的图左上角在原始帧里的位置"),
                Port("roi", DataType.RECT, description="输出的图对应原始帧的哪一块")]
-    params = roi_params(toggle=False)
+    params = roi_params()
 
     @classmethod
     def from_dict(cls, d: dict) -> "Node":

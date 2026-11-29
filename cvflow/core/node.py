@@ -257,14 +257,6 @@ class Node:
     def rect(self, name: str) -> Rect | None:
         return Rect.from_dict(self.values.get(name))
 
-    def roi_reference_image(self):
-        """在哪张图上摆这个节点的 ROI 框。
-
-        采集类节点开了裁剪之后，输出的已经是裁好的小图，在那上面再拖框是没有意义的——
-        这里返回**裁剪之前**的整帧，界面拖框时用它。返回 None 表示按常规（用节点的输入图）。
-        """
-        return None
-
     def on_param_changed(self, name: str, value: Any) -> None:  # noqa: B027
         """Hook for nodes that cache derived data (e.g. reload a template image)."""
 

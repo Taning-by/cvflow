@@ -521,7 +521,7 @@ def test_ui_params_advanced_toggle_and_json_code_apply(win, app):
 
 
 def test_ui_params_roi_place_show_clear(win, app):
-    """ROI 只在「裁剪 ROI」/ 采集节点上：尺寸来自宽/高参数，图上「放置」只拖位置，松手即生效，「完成」退出。"""
+    """ROI 只在「裁剪 ROI」节点上：尺寸来自宽/高参数，图上「放置」只拖位置，松手即生效，「完成」退出。"""
     win.act_run.trigger(); pump(app); win._apply_pending_result()
     win.scene.select_node(node_by_name(win, "宽度区域").id); pump(app)
     panel = win.param_panel
@@ -541,8 +541,8 @@ def test_ui_params_roi_place_show_clear(win, app):
     assert node_by_name(win, "宽度区域").rect("roi") is None
 
 
-def test_ui_params_crop_node_places_a_fixed_size_box_like_the_source_nodes(win, app):
-    """「裁剪 ROI」节点和采集节点的固定 ROI 是同一套：填宽/高、在图上「放置」只拖位置；
+def test_ui_params_crop_node_places_a_fixed_size_box(win, app):
+    """「裁剪 ROI」节点：填宽/高、在图上「放置」只拖位置；
     选中它时图像面板显示的是裁剪**之前**的输入图并画出框，输出就是定尺寸的小图。"""
     g = win.solution.flows["main"]
     node = win.scene.add_node("preprocess.crop", QPointF(100, 600))
@@ -573,18 +573,15 @@ def test_ui_params_crop_node_places_a_fixed_size_box_like_the_source_nodes(win, 
     assert win.image_view.image.width == 640 and len(win.image_view._overlay_items) >= 1   # 整帧 + 橙色 ROI 框
 
 
-def test_ui_params_source_roi_show_uses_the_frame_before_cropping(win, app):
-    """采集节点开了固定 ROI 裁剪后输出的是小图；「显示」要把框画在裁剪之前的整帧上，不然框会跑到小图外面。"""
+def test_ui_params_source_nodes_have_no_roi(win, app):
+    """采集节点不带裁剪：参数面板上没有 ROI 那几项，选中它看到的就是整张图；要裁就接「裁剪 ROI」节点。"""
     src = node_by_name(win, "取图")
-    src.set("roi_w", 100); src.set("roi_h", 80)
-    src.set("roi", {"x": 10, "y": 10, "w": 100, "h": 80})                  # 摆了框就自动开裁剪
-    assert src.get("roi_enabled") is True
+    assert not [p.name for p in src.params if p.name.startswith("roi")]
     win.act_run.trigger(); pump(app); win._apply_pending_result()
     win.scene.select_node(src.id); pump(app)
-    assert win.image_view.image.width == 100                               # 面板上看到的是裁出来的小图
-    button(win.param_panel.widget(), "显示").click(); pump(app)
-    assert win.image_view.image.width == 640 and len(win.image_view._overlay_items) >= 1   # 框显示在整帧上
-    src.set("roi_enabled", False); src.set("roi", None)
+    with pytest.raises(LookupError):
+        button(win.param_panel.widget(), "放置")
+    assert win.image_view.image.width == 640
 
 
 def test_ui_params_choosing_a_model_loads_it_right_away(win, app, tmp_path):

@@ -5,7 +5,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from .node import TRIGGER_PORT, Node
 from .types import types_compatible
@@ -14,6 +14,10 @@ if TYPE_CHECKING:  # pragma: no cover
     from .registry import NodeRegistry
 
 log = logging.getLogger("cvflow.graph")
+
+#: 读流程时先过一遍的改写函数（流程的 dict → dict）。某个功能从一个节点挪到了另一个节点时，
+#: 老方案靠它改接成现在的样子、跑出来的结果不变。由节点所在的模块登记（见 operators/_roi.py）。
+MIGRATIONS: list[Callable[[dict], dict]] = []
 
 
 class GraphError(Exception):
@@ -269,6 +273,8 @@ class Graph:
         为这个让 `Solution.load` 整个失败太重了——用户会以为方案文件坏了。丢掉那根线并写一条
         警告，其余部分照常打开；流程里缺了输入的节点在「检查流程」里本来就看得见。
         """
+        for fix in MIGRATIONS:
+            d = fix(d)
         g = cls(d.get("name", "main"))
         g.description = d.get("description", "")
         for nd in d.get("nodes", []):

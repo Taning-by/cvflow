@@ -301,177 +301,80 @@ def test_cameras_command_reports_every_route(capsys, monkeypatch):
     assert "mvsdk" in out and "Python Demo" in out            # 告诉用户去哪个包里找
 
 
-# ==================================================== 成像参数：存档与白平衡
-def test_loads_the_saved_parameter_group(fake_sdk):
-    """不加载厂商软件存好的那组参数，相机就停在出厂白平衡上，整幅图偏色。"""
-    for team, idx in (("A", 0), ("B", 1), ("C", 2), ("D", 3)):
-        sdk = fake_sdk()
-        cam = make_cam(param_group=team)
-        cam.open()
-        assert ("load_team", idx) in sdk.calls, team
-        cam.close()
-
-
-def test_parameter_group_keep_loads_nothing(fake_sdk):
-    sdk = fake_sdk()
-    cam = make_cam(param_group="keep")
-    cam.open()
-    assert not any(c[0] == "load_team" for c in sdk.calls)
-    cam.close()
-
-
-def test_loads_the_parameter_file(fake_sdk, tmp_path):
+# ==================================================== 颜色从厂商软件存的配置文件来
+def _config_file(tmp_path):
     f = tmp_path / "cam.config"
     f.write_text("fake", encoding="utf-8")
+    return str(f)
+
+
+def test_loads_the_config_file(fake_sdk, tmp_path):
+    """白平衡、颜色这些都在厂商软件存的 .config 里，打开相机时整套交给 SDK 加载。"""
+    path = _config_file(tmp_path)
     sdk = fake_sdk()
-    cam = make_cam(param_file=str(f))
+    cam = make_cam(param_file=path)
     cam.open()
-    assert ("load_file", str(f)) in sdk.calls
+    assert ("load_file", path) in sdk.calls
     cam.close()
 
 
-def test_missing_parameter_file_says_where_to_export_it(fake_sdk, tmp_path):
-    fake_sdk()
+def test_without_a_config_file_nothing_is_loaded(fake_sdk):
+    sdk = fake_sdk()
+    cam = make_cam()
+    cam.open()
+    assert not any(c[0] in ("load_file", "load_team") for c in sdk.calls)
+    cam.close()
+
+
+def test_missing_config_file_is_an_error(fake_sdk, tmp_path):
+    sdk = fake_sdk()
     cam = make_cam(param_file=str(tmp_path / "没有这个文件.config"))
     with pytest.raises(CameraError) as e:
         cam.open()
-    assert "保存当前配置参数到指定文件" in str(e.value)
+    assert "找不到配置文件" in str(e.value)
+    assert ("uninit",) in sdk.calls                        # 开到一半失败要把相机关掉，不占着
 
 
-def test_saved_params_load_before_format_and_exposure(fake_sdk, tmp_path):
-    """存档里也带输出格式和曝光，所以必须先加载、再设我们自己的，否则会被覆盖回去。"""
-    f = tmp_path / "cam.config"
-    f.write_text("fake", encoding="utf-8")
+def test_config_file_loads_before_format_and_exposure(fake_sdk, tmp_path):
+    """配置文件里也带输出格式和曝光，所以必须先加载、再设我们自己的，否则会被覆盖回去。"""
     sdk = fake_sdk()
-    cam = make_cam(param_group="A", param_file=str(f), exposure_us=3000)
+    cam = make_cam(param_file=_config_file(tmp_path), exposure_us=3000)
     cam.open()
     order = [c[0] for c in sdk.calls]
-    assert order.index("load_team") < order.index("load_file") < order.index("fmt")
+    assert order.index("load_file") < order.index("fmt")
     assert order.index("load_file") < order.index("exposure")
     cam.close()
 
 
-def test_white_balance_modes(fake_sdk):
+def test_white_balance_is_never_touched(fake_sdk):
+    """白平衡只从配置文件来：这边一个白平衡的函数都不调，旧方案里留下的白平衡设置也不理。"""
     sdk = fake_sdk()
-    cam = make_cam(wb_mode="auto")
+    cam = make_cam(wb_mode="manual", wb_gain="1.0,1.0,1.6", param_group="A")
     cam.open()
-    assert ("wb_mode", True) in sdk.calls and not any(c[0] == "wb_once" for c in sdk.calls)
-    cam.close()
-
-    sdk = fake_sdk()
-    cam = make_cam(wb_mode="once")
-    cam.open()
-    # 一次性白平衡之前要先关连续自动，否则下一帧就被算回去了
-    assert sdk.calls.index(("wb_mode", False)) < sdk.calls.index(("wb_once",))
+    cam.grab(0.1)
+    assert not any(c[0] in ("wb_mode", "wb_once", "wb_gain", "load_team") for c in sdk.calls)
     cam.close()
 
 
-def test_keep_does_not_touch_white_balance(fake_sdk):
-    sdk = fake_sdk()
-    cam = make_cam(wb_mode="keep")
-    cam.open()
-    assert not any(c[0] in ("wb_mode", "wb_once", "wb_gain") for c in sdk.calls)
-    cam.close()
-
-
-def test_manual_white_balance_gain_is_in_multiples(fake_sdk):
-    """参数里一律填倍数（和 GenICam 的 BalanceRatio 同单位），到了 SDK 才换成 ×100 的刻度。"""
-    for text, want in (("1.0,1.0,1.6", (100, 100, 160)),
-                       ("1, 1, 1.6", (100, 100, 160)),
-                       ("1.0 1.0 1.6", (100, 100, 160))):
-        sdk = fake_sdk()
-        cam = make_cam(wb_mode="manual", wb_gain=text)
-        cam.open()
-        assert ("wb_gain", want) in sdk.calls, text
-        assert sdk.calls.index(("wb_mode", False)) < sdk.calls.index(("wb_gain", want))
-        cam.close()
-
-
-def test_gain_in_vendor_scale_is_refused_with_the_conversion(fake_sdk):
-    """照抄厂商软件里的 160 会把画面打爆，要当场拒掉并说清怎么换算。"""
-    fake_sdk()
-    cam = make_cam(wb_mode="manual", wb_gain="100,100,160")
-    with pytest.raises(CameraError) as e:
-        cam.open()
-    assert "除以 100" in str(e.value)
-
-
-def test_manual_white_balance_rejects_bad_gain(fake_sdk):
-    for bad in ("", "1.0,1.6", "红,绿,蓝", "-1,1,1"):
-        fake_sdk()
-        cam = make_cam(wb_mode="manual", wb_gain=bad)
-        with pytest.raises(CameraError):
-            cam.open()
-
-
-def test_mono_camera_skips_white_balance(fake_sdk):
-    """黑白相机没有白平衡这回事，设了反而可能报错。"""
-    sdk = fake_sdk(mono=True)
-    cam = make_cam(wb_mode="once")
-    cam.open()
-    assert not any(c[0] in ("wb_mode", "wb_once") for c in sdk.calls)
-    cam.close()
-
-
-def test_camera_node_passes_the_imaging_params_through(tmp_path):
-    """这些参数得真从节点传到相机配置里，否则界面上填了也没用。"""
+def test_camera_node_passes_the_config_file_through(tmp_path):
+    """配置文件得真从节点传到相机那边，否则界面上选了也没用。"""
     from cvflow.operators.source import CameraSource
-    f = tmp_path / "cam.config"
-    f.write_text("fake", encoding="utf-8")
+    path = _config_file(tmp_path)
     node = CameraSource("n1")
     node.set("kind", "mindvision")
-    node.set("param_group", "A")
-    node.set("param_file", str(f))
-    node.set("wb_mode", "manual")
-    node.set("wb_gain", "1.0,1.0,1.6")
+    node.set("param_file", path)
     cfg = node._config()
-    assert cfg["param_group"] == "A" and cfg["param_file"] == str(f)
-    assert cfg["wb_mode"] == "manual" and cfg["wb_gain"] == "1.0,1.0,1.6"
+    assert cfg["param_file"] == path
+    assert not ({"wb_mode", "wb_gain", "param_group"} & set(cfg))
 
 
-# ==================================================== 白平衡是通用能力，不是哪一家专有
-def test_white_balance_on_a_genicam_style_camera():
-    """海康 / GenTL 走的是 SFNC 特性名，基类里实现，和迈德威视无关。"""
-    from cvflow.camera.base import Camera
-
-    class Fake(Camera):
-        kind = "fake"
-
-        def __init__(self):
-            super().__init__("c", {})
-            self.feats: list = []
-
-        def open(self): ...
-        def close(self): ...
-        def _grab_raw(self, t): ...
-        def set_feature(self, name, value):
-            self.feats.append((name, value))
-
-    cam = Fake()
-    cam.apply_white_balance({"wb_mode": "auto"})
-    assert ("BalanceWhiteAuto", "Continuous") in cam.feats
-
-    cam = Fake()
-    cam.apply_white_balance({"wb_mode": "once"})
-    assert ("BalanceWhiteAuto", "Once") in cam.feats
-
-    cam = Fake()
-    cam.apply_white_balance({"wb_mode": "manual", "wb_gain": "1.0,1.0,1.6"})
-    assert cam.feats[0] == ("BalanceWhiteAuto", "Off")      # 不先关自动就会被算回去
-    assert ("BalanceRatioSelector", "Blue") in cam.feats and ("BalanceRatio", 1.6) in cam.feats
-
-    cam = Fake()
-    cam.apply_white_balance({"wb_mode": "keep"})
-    assert cam.feats == []                                  # keep 不碰相机
-
-
-def test_wb_gain_parser_rejects_the_vendor_scale():
-    from cvflow.camera.base import parse_wb_gain
-    assert parse_wb_gain("1.0,1.0,1.6") == (1.0, 1.0, 1.6)
-    assert parse_wb_gain("") is None
-    with pytest.raises(CameraError) as e:
-        parse_wb_gain("100,100,160")
-    assert "除以 100" in str(e.value)
+def test_old_solution_with_removed_white_balance_params_still_loads():
+    """以前存的方案里带着已经删掉的白平衡 / 参数组设置，打开时不能报错。"""
+    from cvflow.operators.source import CameraSource
+    node = CameraSource.from_dict({"id": "n1", "name": "相机", "values": {
+        "kind": "mindvision", "camera": "cam1", "wb_mode": "manual", "wb_gain": "1,1,1.6", "param_group": "A"}})
+    assert node.get("camera") == "cam1" and node.get("kind") == "mindvision"
+    assert not ({"wb_mode", "wb_gain", "param_group"} & set(node._config()))
 
 
 # ==================================================== 参数按相机类型露面
@@ -482,22 +385,25 @@ def test_camera_params_are_filtered_by_camera_kind():
     names = lambda: {p.name for p in node.visible_params()}
 
     node.set("kind", "folder")
-    assert not (names() & {"backend", "cti", "sdk_path", "user_set",
-                           "param_group", "param_file", "wb_mode", "exposure_us"})
+    assert not (names() & {"backend", "cti", "sdk_path", "user_set", "param_file", "exposure_us"})
 
     node.set("kind", "mindvision")
-    assert {"param_group", "param_file", "sdk_path", "wb_mode", "exposure_us"} <= names()
+    assert {"param_file", "sdk_path", "exposure_us"} <= names()
     assert not (names() & {"cti", "backend", "user_set"})   # 这几样迈德威视用不上
 
     node.set("kind", "hik")
-    assert {"user_set", "sdk_path", "wb_mode"} <= names()
-    assert not (names() & {"param_group", "param_file", "cti", "backend"})
+    assert {"user_set", "sdk_path"} <= names()
+    assert not (names() & {"param_file", "cti", "backend"})
 
     node.set("kind", "genicam")
     assert {"cti", "user_set", "features"} <= names()
 
     node.set("kind", "opencv")
-    assert "backend" in names() and not (names() & {"cti", "sdk_path", "param_group"})
+    assert "backend" in names() and not (names() & {"cti", "sdk_path", "param_file"})
+    assert "exposure_us" in names()
+
+    # 白平衡不在节点上调（在厂商软件里调好、存下来），所以哪种相机都没有这几项
+    assert not ({"wb_mode", "wb_gain", "param_group"} & {p.name for p in CameraSource.params})
 
 
 def test_hidden_params_still_have_values():
@@ -505,9 +411,9 @@ def test_hidden_params_still_have_values():
     from cvflow.operators.source import CameraSource
     node = CameraSource("n")
     node.set("kind", "folder")
-    assert "param_group" not in {p.name for p in node.visible_params()}
-    assert node.get("param_group") == "keep"
-    assert node._config()["param_group"] == "keep"
+    assert "user_set" not in {p.name for p in node.visible_params()}
+    assert node.get("user_set") == "keep"
+    assert node._config()["user_set"] == "keep"
 
 
 def test_changing_the_camera_kind_triggers_a_panel_rebuild():
@@ -521,7 +427,7 @@ def test_changing_the_camera_kind_triggers_a_panel_rebuild():
 def test_enum_choices_are_shown_in_chinese_but_stored_raw():
     """下拉框翻译只管显示：存进方案文件的必须还是原始取值。"""
     from cvflow.ui.i18n import tr_choice
-    assert tr_choice("wb_mode", "once") == "打开时做一次"
+    assert tr_choice("trigger_mode", "hardware") == "硬触发"
     assert tr_choice("kind", "mindvision") == "迈德威视"
     # 同名参数在不同节点上含义不同，按参数名分域查，不会串味
     assert tr_choice("method", "linear") == "线性拉伸"
@@ -554,3 +460,201 @@ def test_every_enum_choice_has_a_chinese_label():
                     continue
                 missing.add(f"{p.name}.{c}")
     assert not missing, f"这些选项还没有中文：{sorted(missing)}"
+
+
+# ==================================================== 设置了没生效要说出来
+def test_rejected_setting_is_an_error_not_a_silent_no_op(fake_sdk):
+    """SDK 的设置类函数失败时可能只返回错误码、不抛异常。不看返回值的话，现场就是"设了没反应也不报错"。"""
+    sdk = fake_sdk()
+    sdk.CameraSetExposureTime = lambda hc, v: -4
+    sdk.CameraGetErrorString = lambda code: "不支持的参数".encode("gbk")
+    cam = make_cam(exposure_us=3000)
+    with pytest.raises(CameraError) as e:
+        cam.open()
+    msg = str(e.value)
+    assert "设置曝光时间失败" in msg and "不支持的参数" in msg and "-4" in msg
+    assert ("uninit",) in sdk.calls                        # 开到一半失败要把相机关掉，不占着
+
+    for name, cfg, want in (("CameraSetTriggerMode", {"trigger_mode": "software"}, "设置触发方式失败"),
+                            ("CameraSetAnalogGainX", {"gain": 2.0}, "设置增益失败"),
+                            ("CameraSetIspOutFormat", {}, "设置输出格式失败")):
+        sdk = fake_sdk()
+        setattr(sdk, name, lambda *a: -1)
+        with pytest.raises(CameraError) as e:
+            make_cam(**cfg).open()
+        assert want in str(e.value) and "错误码 -1" in str(e.value), name
+
+
+def test_config_file_that_did_not_load_is_an_error(fake_sdk, tmp_path):
+    """配置文件没加载上，相机就停在别的参数上，颜色自然不对——这种失败不能悄悄过去。"""
+    sdk = fake_sdk()
+    sdk.CameraReadParameterFromFile = lambda hc, path: -6
+    with pytest.raises(CameraError) as e:
+        make_cam(param_file=_config_file(tmp_path)).open()
+    assert "加载配置文件" in str(e.value) and "错误码 -6" in str(e.value)
+
+    sdk = fake_sdk()                                       # 老版本 SDK 没有这个函数，也不能当没这回事
+    del sdk.CameraReadParameterFromFile
+    with pytest.raises(CameraError) as e:
+        make_cam(param_file=_config_file(tmp_path)).open()
+    assert "CameraReadParameterFromFile" in str(e.value)
+
+
+def add_getters(sdk, **state):
+    """给假 SDK 配上读状态的函数。"""
+    st = {"trigger": 0, "ae": 1, "exposure": 30000.0, "gain": 2.0, "rgb": (118, 100, 160)}
+    st.update(state)
+    sdk.CameraGetTriggerMode = lambda hc: st["trigger"]
+    sdk.CameraGetAeState = lambda hc: st["ae"]
+    sdk.CameraGetExposureTime = lambda hc: st["exposure"]
+    sdk.CameraGetAnalogGainX = lambda hc: st["gain"]
+    sdk.CameraGetGain = lambda hc: st["rgb"]
+    return st
+
+
+def test_opening_logs_what_the_camera_actually_runs_with(fake_sdk, caplog, tmp_path):
+    """打开时把相机实际用的那一套读回来写进日志：和厂商软件里的数一对，就知道配置文件加载上没有。"""
+    path = _config_file(tmp_path)
+    sdk = fake_sdk()
+    add_getters(sdk, trigger=1, ae=1, exposure=1200000.0)
+    cam = make_cam(param_file=path)
+    with caplog.at_level("INFO", logger="cvflow.camera"):
+        cam.open()
+    line = next(r.getMessage() for r in caplog.records if "已打开" in r.getMessage())
+    for want in (f"配置文件 {path}", "触发=软触发", "曝光=1200 毫秒（自动曝光）", "增益=2 倍", "R/G/B 增益=118/100/160"):
+        assert want in line, want
+    cam.close()
+
+    sdk = fake_sdk()                                       # 没选配置文件也要说清楚用的是哪一套
+    add_getters(sdk)
+    caplog.clear()
+    cam = make_cam()
+    with caplog.at_level("INFO", logger="cvflow.camera"):
+        cam.open()
+    assert "没有指定配置文件" in next(r.getMessage() for r in caplog.records if "已打开" in r.getMessage())
+    cam.close()
+
+
+def test_state_is_described_even_when_the_sdk_has_no_getters(fake_sdk):
+    """各版本 SDK 接口有出入：读不出来的项略过，不能因为多看一眼把相机开挂了。"""
+    fake_sdk()
+    cam = make_cam()
+    cam.open()
+    assert cam.describe_state() == "这个版本的 SDK 读不出相机状态"
+    cam.close()
+    assert cam.describe_state() == "相机没有打开"
+
+
+def test_slow_frame_says_where_the_time_went(fake_sdk, caplog, monkeypatch):
+    from cvflow.camera import mindvision_cam
+    monkeypatch.setattr(mindvision_cam, "_SLOW_GRAB_S", 0.0)       # 让每一帧都算"慢"
+    sdk = fake_sdk()
+    st = add_getters(sdk, trigger=0, ae=1, exposure=1100000.0)
+    cam = make_cam()
+    cam.open()
+    with caplog.at_level("INFO", logger="cvflow.camera"):
+        cam.grab(0.1)
+        cam.grab(0.1)                                              # 连着慢只报一次，不刷屏
+    hits = [r.getMessage() for r in caplog.records if "等相机出图用了" in r.getMessage()]
+    assert len(hits) == 1 and "当前曝光 1100 毫秒（自动曝光开着）" in hits[0]
+
+    st["trigger"] = 2                                              # 硬触发：等信号本来就要等，不算慢
+    cam._slow_told = 0.0
+    caplog.clear()
+    with caplog.at_level("INFO", logger="cvflow.camera"):
+        cam.grab(0.1)
+    assert not [r for r in caplog.records if "等相机出图用了" in r.getMessage()]
+    cam.close()
+
+
+def test_failed_image_processing_is_not_passed_off_as_a_frame(fake_sdk):
+    sdk = fake_sdk()
+    sdk.CameraImageProcess = lambda hc, raw, buf, head: -1
+    cam = make_cam()
+    cam.open()
+    with pytest.raises(CameraError) as e:
+        cam.grab(0.1)
+    assert "图像处理失败" in str(e.value)
+    assert ("release",) in sdk.calls                       # 出错也要把相机的缓冲还回去
+    cam.close()
+
+
+def test_failed_soft_trigger_is_reported(fake_sdk):
+    sdk = fake_sdk()
+    sdk.CameraSoftTrigger = lambda hc: -1
+    cam = make_cam(trigger_mode="software")
+    cam.open()
+    with pytest.raises(CameraError) as e:
+        cam.software_trigger()
+    assert "软触发失败" in str(e.value)
+    cam.close()
+
+
+# ==================================================== 相机被反复关开要看得见
+def _folder_with_image(tmp_path, name):
+    import cv2
+    d = tmp_path / name
+    d.mkdir()
+    cv2.imwrite(str(d / "a.png"), np.zeros((4, 4, 3), np.uint8))
+    return str(d)
+
+
+def test_two_nodes_fighting_over_one_camera_name_is_reported(tmp_path, caplog):
+    """两个设置不同的节点共用一个相机名，会轮流把相机关掉重开：流程照样跑，只是每张图多花一次开相机的时间。"""
+    from cvflow.camera.manager import CameraManager
+    mgr = CameraManager()
+    a = {"source": _folder_with_image(tmp_path, "a"), "exposure_us": 1000}
+    b = {"source": _folder_with_image(tmp_path, "b"), "exposure_us": 2000}
+    with caplog.at_level("WARNING", logger="cvflow.camera"):
+        cam_a = mgr.get_or_create("cam0", "folder", a, owner=("n1", "相机1"))
+        cam_a.grab(0.1)
+        cam_b = mgr.get_or_create("cam0", "folder", b, owner=("n2", "相机2"))
+        assert cam_b is not cam_a and not cam_a.is_open        # 前一个节点的相机被关掉了
+        mgr.get_or_create("cam0", "folder", a, owner=("n1", "相机1"))
+    hits = [r.getMessage() for r in caplog.records if "共用" in r.getMessage()]
+    assert len(hits) == 1                                      # 来回抢只提醒一次，不刷屏
+    assert "相机1" in hits[0] and "相机2" in hits[0] and "来源" in hits[0] and "曝光时间" in hits[0]
+    mgr.close_all()
+
+
+def test_editing_one_node_or_sharing_identical_settings_is_not_a_clash(tmp_path, caplog):
+    from cvflow.camera.manager import CameraManager
+    mgr = CameraManager()
+    src = _folder_with_image(tmp_path, "a")
+    with caplog.at_level("WARNING", logger="cvflow.camera"):
+        mgr.get_or_create("cam0", "folder", {"source": src, "exposure_us": 1000}, owner=("n1", "相机1"))
+        mgr.get_or_create("cam0", "folder", {"source": src, "exposure_us": 2000}, owner=("n1", "相机1"))  # 改参数
+        mgr.get_or_create("cam0", "folder", {"source": src, "exposure_us": 2000}, owner=("n2", "相机2"))  # 设置一样
+    assert not [r for r in caplog.records if "共用" in r.getMessage()]
+    mgr.close_all()
+
+
+def test_camera_node_tells_the_manager_who_is_asking(tmp_path, monkeypatch):
+    from cvflow.operators import source
+    seen = []
+    real = source.camera_manager.get_or_create
+
+    def spy(name, kind, config=None, owner=None):
+        seen.append(owner)
+        return real(name, kind, config, owner=owner)
+
+    monkeypatch.setattr(source.camera_manager, "get_or_create", spy)
+    node = source.CameraSource("相机1")
+    node.set("camera", "_who_asks")
+    node.set("source", _folder_with_image(tmp_path, "a"))
+    try:
+        node.setup()
+        assert seen == [(node.id, node.name)]
+    finally:
+        node.teardown()
+
+
+def test_opening_inside_a_grab_is_logged_with_its_duration(tmp_path, caplog):
+    """开相机的时间算在那一次取图里。只该头一帧碰上；每帧都有这一行，就是相机在被反复关开。"""
+    from cvflow.camera.manager import create_camera
+    cam = create_camera("folder", "cam0", {"source": _folder_with_image(tmp_path, "a")})
+    with caplog.at_level("INFO", logger="cvflow.camera"):
+        cam.grab(0.1)
+        cam.grab(0.1)
+    assert len([r for r in caplog.records if "先打开用了" in r.getMessage()]) == 1
+    cam.close()

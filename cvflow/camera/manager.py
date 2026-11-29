@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any
 
 from .base import Camera, CameraError
@@ -96,21 +97,63 @@ def create_camera(kind: str, name: str, config: dict[str, Any] | None = None) ->
     return cls(name, config)
 
 
+#: 设置项的中文名，报"两个节点差在哪"时用
+_CONFIG_LABELS = {"source": "来源", "grayscale": "转灰度", "backend": "采集后端", "user_set": "相机用户集",
+                  "trigger_mode": "触发方式", "trigger_source": "触发信号线", "exposure_us": "曝光时间",
+                  "gain": "增益", "param_file": "相机配置文件", "cti": "GenTL 驱动",
+                  "sdk_path": "厂商 SDK 目录", "features": "相机特性"}
+
+
 class CameraManager:
+    #: 同一个相机名被抢来抢去时，隔多久提醒一次（每次取图都报会刷屏）
+    CLASH_WARN_EVERY_S = 30.0
+
     def __init__(self) -> None:
         self._cams: dict[str, Camera] = {}
         self._lock = threading.RLock()
+        self._owners: dict[str, tuple[str, str]] = {}    # 相机名 → 当前这台是哪个节点要的（id, 名字）
+        self._clash_told: dict[str, float] = {}
 
-    def get_or_create(self, name: str, kind: str, config: dict[str, Any] | None = None) -> Camera:
+    def get_or_create(self, name: str, kind: str, config: dict[str, Any] | None = None,
+                      owner: tuple[str, str] | None = None) -> Camera:
+        """取名为 name 的相机；类型或设置变了就关掉旧的、按新的重建（下次取图时重新打开）。
+
+        ``owner`` 是来要相机的节点（id, 名字）。改了节点参数后重建是正常的；但**两个设置不同的
+        节点共用一个相机名**时，它们会轮流把对方的相机关掉重开——每次取图多花一次开相机的时间
+        （厂商 SDK 要一秒左右），拿到的还总是相机刚打开的第一帧。这种情况流程照样能跑，
+        所以必须说出来。
+        """
         with self._lock:
             cam = self._cams.get(name)
             if cam is not None and (cam.kind != kind or cam.config != dict(config or {})):
+                self._note_clash(name, cam, kind, dict(config or {}), owner)
                 cam.close()
                 cam = None
             if cam is None:
                 cam = create_camera(kind, name, config)
                 self._cams[name] = cam
+                if owner is not None:
+                    self._owners[name] = owner
             return cam
+
+    def _note_clash(self, name: str, cam: Camera, kind: str, config: dict[str, Any],
+                    owner: tuple[str, str] | None) -> None:
+        prev = self._owners.get(name)
+        if owner is None or prev is None or prev[0] == owner[0]:
+            return                                       # 同一个节点改了参数：正常的重建
+        now = time.monotonic()
+        told = self._clash_told.get(name)
+        if told is not None and now - told < self.CLASH_WARN_EVERY_S:
+            return
+        self._clash_told[name] = now
+        diff = [_CONFIG_LABELS.get(k, k) for k in sorted(set(cam.config) | set(config))
+                if cam.config.get(k) != config.get(k)]
+        if cam.kind != kind:
+            diff.insert(0, "相机类型")
+        log.warning("相机名 %r 被两个设置不同的节点共用（%s 和 %s，差在：%s）。它们会轮流把相机关掉重开，"
+                    "每次取图都要多花一次开相机的时间，拿到的还总是相机刚打开的第一帧。"
+                    "是两台相机就各起各的相机名；是同一台相机就把两个节点的这几项设成一样",
+                    name, prev[1], owner[1], "、".join(diff) or "设置")
 
     def get(self, name: str) -> Camera | None:
         return self._cams.get(name)
@@ -121,6 +164,7 @@ class CameraManager:
     def close(self, name: str) -> None:
         with self._lock:
             cam = self._cams.pop(name, None)
+            self._owners.pop(name, None)
             if cam is not None:
                 cam.close()
 
@@ -132,6 +176,7 @@ class CameraManager:
                 except Exception:
                     log.exception("关闭相机 %s 失败", cam.name)
             self._cams.clear()
+            self._owners.clear()
 
 
 camera_manager = CameraManager()
