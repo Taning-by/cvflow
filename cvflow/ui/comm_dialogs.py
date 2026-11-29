@@ -20,7 +20,7 @@ from ..comm.ads import ADS_DTYPE_LABELS, AdsPoint, guess_point_type
 from ..comm.framing import FRAMING_LABELS, LENGTH_SEMANTIC_LABELS
 from ..comm.handshake import (BUSY_POLICY_LABELS, DEDUP_LABELS, ERROR_TEXT, HandshakeConfig)
 from ..comm.manager import (ACTION_LABELS, DATA_MATCH_LABELS, DEVICE_KIND_LABELS, DEVICE_KINDS,
-                            DEVICE_STATUS, DEVICE_STATUS_LABELS, PLANNED_PROTOCOLS,
+                            PLANNED_PROTOCOLS,
                             RULE_SOURCE_LABELS, SEND_TARGET_LABELS, TEXT_MATCH_LABELS,
                             TRIGGER_ACTIONS, WHEN_LABELS, ReceiveRule, SendRule)
 from ..comm.modbus_map import (AREA_INFO, DIRECTION_LABELS, DTYPE_LABELS, LAYOUT_LABELS,
@@ -144,8 +144,7 @@ class DeviceDialog(_BaseDialog):
         self.name = QLineEdit(name or "plc")
         self.kind = QComboBox()
         for k in sorted(DEVICE_KINDS):
-            note = DEVICE_STATUS_LABELS.get(DEVICE_STATUS.get(k, ""), "")
-            self.kind.addItem(f"{DEVICE_KIND_LABELS.get(k, k)}{note}", k)
+            self.kind.addItem(DEVICE_KIND_LABELS.get(k, k), k)
         self.kind.setCurrentIndex(max(0, self.kind.findData(kind)))
         self.kind.setEnabled(not name)          # 类型定了就不改了，改类型等于换一台设备
         self.enabled = QCheckBox(tr("启用"))

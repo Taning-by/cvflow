@@ -79,7 +79,6 @@ DEVICE_STATUS = {
     "modbus_rtu_client": "ready",
     "mc": "untested", "s7": "untested", "ads": "untested",
 }
-DEVICE_STATUS_LABELS = {"ready": "", "untested": "（未经真机验证）"}
 
 #: 还没实现的协议：只用于在界面上说明"没有"，不会出现在可新建的设备类型里。
 PLANNED_PROTOCOLS = {
@@ -643,7 +642,6 @@ class CommManager:
         for dev in self.devices.values():
             info = dev.info()
             info["kind_label"] = DEVICE_KIND_LABELS.get(dev.kind, dev.kind)
-            info["status_note"] = DEVICE_STATUS_LABELS.get(DEVICE_STATUS.get(dev.kind, ""), "")
             info["last_comm"] = max(dev.last_rx, dev.last_tx)
             rows.append(info)
         return rows

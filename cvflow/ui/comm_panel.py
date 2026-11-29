@@ -829,7 +829,7 @@ class CommPanel(QWidget):
                 status, color = "✖ 未连接", C["ng"]
             else:
                 status, color = "○ 未连接", C["muted"]
-            cells = [info["name"], info["kind_label"] + info["status_note"], status, info["peer"],
+            cells = [info["name"], info["kind_label"], status, info["peer"],
                      str(info["rx"]), str(info["tx"]), _ago(info["last_comm"]), info["error"]]
             for c, text in enumerate(cells):
                 item = QTableWidgetItem(text)

@@ -1843,7 +1843,7 @@ def test_ui_comm_ads_device_points_and_symbol_picker(win, modal, monkeypatch, ap
     try:
         def add_ads(self):
             self.name.setText("beckhoff"); self.kind.setCurrentIndex(self.kind.findData("ads"))
-            assert "未经真机验证" in self.kind.currentText()
+            assert "未经真机验证" not in self.kind.currentText()
             self._fields["host"].setText("127.0.0.1"); self._fields["port"].setValue(sim.bound_port)
             self._fields["net_id"].setText("1.2.3")
             assert "AMS Net ID" in self.validate()          # Net ID 写得不对：当场指出来
