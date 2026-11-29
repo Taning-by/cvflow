@@ -276,6 +276,53 @@ def test_publish_again_adds_a_commit_and_guards_against_going_backwards(repo, tm
     assert _online(remote)["version"] == "1.1.0"
 
 
+def test_publish_file_name_is_exactly_latest_json(repo, monkeypatch):
+    """1.1.3 那次在 Windows 上发版，推上去的文件名是 "latest.json\\r"：脚本用文本模式把清单名写给 git，
+    Windows 把换行换成了回车加换行，回车成了文件名的一部分。软件按 latest.json 去读是 404。
+    所以和 git 之间只能按字节收发——这里盯住每一次调用。"""
+    work, remote = repo
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import publish_update
+    finally:
+        sys.path.pop(0)
+    real, seen = subprocess.run, []
+
+    def spy(cmd, **kw):
+        seen.append((cmd, kw))
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(publish_update.subprocess, "run", spy)
+    _publish(work, "--link", "https://pan.quark.cn/s/a", "--notes", "一", "--version", "1.2.0")
+    assert seen
+    for cmd, kw in seen:
+        assert not (kw.get("text") or kw.get("universal_newlines") or kw.get("encoding")), cmd
+        assert kw.get("input") is None or isinstance(kw["input"], bytes), cmd
+        assert b"\r" not in (kw.get("input") or b""), cmd
+    names = real(["git", "ls-tree", "--name-only", "-z", "release-info"], cwd=remote, capture_output=True).stdout
+    assert names == b"latest.json\0"
+
+
+def test_publish_repairs_a_branch_left_with_the_broken_file_name(repo):
+    """线上已经是那次坏掉的样子（文件叫 "latest.json\\r"）：再发一次就好了，接在它后面，不用强推。"""
+    work, remote = repo
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=work, input=b'{"version": "1.1.3"}\n',
+                          capture_output=True, check=True).stdout.decode().strip()
+    tree = subprocess.run(["git", "mktree"], cwd=work, input=f"100644 blob {blob}\tlatest.json\r\n".encode(),
+                          capture_output=True, check=True).stdout.decode().strip()
+    broken = _git(work, "commit-tree", tree, "-m", "发布 1.1.3")
+    _git(work, "push", "-q", "origin", f"{broken}:refs/heads/release-info")
+    with pytest.raises(subprocess.CalledProcessError):
+        _online(remote)                                                    # 坏的时候就是读不到
+
+    _publish(work, "--link", "https://pan.quark.cn/s/a", "--notes", "重发", "--version", "1.1.3")
+    assert _online(remote)["version"] == "1.1.3" and _online(remote)["notes"] == "重发"
+    names = subprocess.run(["git", "ls-tree", "--name-only", "-z", "release-info"], cwd=remote,
+                           capture_output=True).stdout
+    assert names == b"latest.json\0"                                       # 那个带回车的文件不在了
+    assert _git(remote, "rev-parse", "release-info^") == broken            # 接在后面，没有改写历史
+
+
 def test_publish_dry_run_and_sanity_checks(repo, tmp_path, capsys):
     work, remote = repo
     assert _publish(work, "--link", "https://pan.quark.cn/s/a", "--version", "1.2.0", "--dry-run") == 0

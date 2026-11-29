@@ -28,10 +28,8 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
-import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,10 +39,18 @@ from cvflow import __version__, updater  # noqa: E402
 
 
 def git(*args: str, cwd: Path = ROOT, stdin: str | None = None, check: bool = True) -> str:
-    p = subprocess.run(["git", *args], cwd=cwd, input=stdin, capture_output=True, text=True, encoding="utf-8")
+    """跑一条 git 命令，返回它的输出。
+
+    和 git 之间一律按**字节**收发、自己编解码，不用 Python 的文本模式：Windows 上文本模式会把
+    写给 git 的换行换成回车加换行，``git mktree`` 就把那个回车当成了文件名的一部分——1.1.3 那次
+    推上去的文件叫 ``latest.json\\r``，软件按 latest.json 去读是 404，怎么查都没有新版本。
+    """
+    p = subprocess.run(["git", *args], cwd=cwd, input=None if stdin is None else stdin.encode("utf-8"),
+                       capture_output=True)
+    out, err = (b.decode("utf-8", "replace").strip() for b in (p.stdout, p.stderr))
     if check and p.returncode != 0:
-        raise SystemExit(f"git {' '.join(args)} 失败：\n{p.stderr.strip() or p.stdout.strip()}")
-    return p.stdout.strip()
+        raise SystemExit(f"git {' '.join(args)} 失败：\n{err or out}")
+    return out
 
 
 def published(remote: str, branch: str, cwd: Path = ROOT) -> tuple[str, dict | None]:
@@ -54,10 +60,9 @@ def published(remote: str, branch: str, cwd: Path = ROOT) -> tuple[str, dict | N
         return "", None
     commit = line.split()[0]
     git("fetch", "--quiet", remote, f"refs/heads/{branch}", cwd=cwd)
-    text = subprocess.run(["git", "show", f"{commit}:{updater.MANIFEST_NAME}"], cwd=cwd,
-                          capture_output=True, text=True, encoding="utf-8")
+    text = git("show", f"{commit}:{updater.MANIFEST_NAME}", cwd=cwd, check=False)   # 读不出来就当线上没有清单
     try:
-        return commit, json.loads(text.stdout) if text.returncode == 0 else None
+        return commit, json.loads(text) if text else None
     except ValueError:
         return commit, None
 
@@ -65,18 +70,17 @@ def published(remote: str, branch: str, cwd: Path = ROOT) -> tuple[str, dict | N
 def push_manifest(manifest: dict, remote: str, branch: str, parent: str, cwd: Path = ROOT) -> str:
     """把清单做成 release-info 分支上的一个新提交并推上去，全程不碰工作区和当前分支。"""
     text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8", newline="\n") as f:
-        f.write(text)
-        tmp = f.name
-    try:
-        blob = git("hash-object", "-w", tmp, cwd=cwd)
-    finally:
-        os.unlink(tmp)
-    tree = git("mktree", cwd=cwd, stdin=f"100644 blob {blob}\t{updater.MANIFEST_NAME}\n")
+    blob = git("hash-object", "-w", "--stdin", cwd=cwd, stdin=text)
+    tree = git("mktree", "-z", cwd=cwd, stdin=f"100644 blob {blob}\t{updater.MANIFEST_NAME}\0")
     args = ["commit-tree", tree, "-m", f"发布 {manifest['version']}"]
     if parent:
         args += ["-p", parent]
     commit = git(*args, cwd=cwd)
+    # 推之前把要推的东西读回来核对一遍：文件名或内容不对的话，推上去软件也读不到，不如当场报出来
+    names = [n for n in git("ls-tree", "--name-only", "-z", commit, cwd=cwd).split("\0") if n]
+    back = git("show", f"{commit}:{updater.MANIFEST_NAME}", cwd=cwd, check=False)
+    if names != [updater.MANIFEST_NAME] or not back or json.loads(back) != manifest:
+        raise SystemExit(f"生成的清单不对（分支里的文件是 {names!r}），没有推送。这是发版脚本的问题，请反馈")
     git("push", remote, f"{commit}:refs/heads/{branch}", cwd=cwd)
     return commit
 
