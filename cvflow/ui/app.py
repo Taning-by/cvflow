@@ -30,6 +30,7 @@ def main(argv=None) -> int:
     path = next((a for a in argv[1:] if a.endswith(".json")), None)
     win = MainWindow(path)
     win.show()
+    win.schedule_update_check()       # 过几秒在后台看看有没有新版本，没外网就安静跳过
     return app.exec()
 
 

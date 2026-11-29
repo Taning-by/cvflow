@@ -70,6 +70,13 @@ if _bug_cfg.is_file():
     datas.append((str(_bug_cfg), "."))
 else:
     print("spec: packaging/bug_report.json not found - 'Report a bug' will only be able to save to a file")
+
+# "帮助 → 检查更新"去哪里读版本清单。默认读 GitHub 的 release-info 分支，一般不用配；
+# 想换成自己的服务器，或者给内网客户打一个启动时不检查更新的包，才需要放 packaging/update.json
+# （格式见 update.example.json）。
+_update_cfg = ROOT / "packaging" / "update.json"
+if _update_cfg.is_file():
+    datas.append((str(_update_cfg), "."))
 binaries = onnxruntime_binaries() + nvidia_binaries()
 
 # 这些模块由注册表按名字动态加载，静态分析看不出来，必须显式列出。

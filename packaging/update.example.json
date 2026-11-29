@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "manifest_urls": [
+    "https://api.github.com/repos/Taning-by/cvflow/contents/latest.json?ref=release-info",
+    "https://raw.githubusercontent.com/Taning-by/cvflow/release-info/latest.json"
+  ]
+}

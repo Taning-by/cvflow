@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -79,6 +80,9 @@ class MainWindow(QMainWindow):
         self._code_applied = ""                    # 已应用的脚本原文，用来判断"有没有改动"
         self._default_docks = False
         self._preloading: set[str] = set()      # 正在后台加载模型的节点，避免重复开线程
+        self._update_checker = None             # 后台查更新的对象（见 check_for_updates）
+        self._update_dialog = None
+        self._update_manual = False             # 这一次检查是不是用户从菜单里点的
 
         self._autorun_timer = QTimer(self)
         self._autorun_timer.setSingleShot(True)
@@ -894,6 +898,13 @@ class MainWindow(QMainWindow):
         p.addAction(QAction(tr("Reload plugins"), self, triggered=self._reload_plugins))
         h = m.addMenu(tr("&Help"))
         h.addAction(QAction(tr("Report a bug…"), self, triggered=self._report_bug))
+        h.addAction(QAction("检查更新…", self, triggered=lambda: self.check_for_updates(manual=True)))
+        from . import update_dialog
+        self.act_auto_update = QAction("启动时自动检查更新", self, checkable=True)
+        self.act_auto_update.setChecked(update_dialog.auto_check_enabled())
+        self.act_auto_update.toggled.connect(update_dialog.set_auto_check)
+        h.addAction(self.act_auto_update)
+        h.addSeparator()
         h.addAction(QAction(tr("About"), self, triggered=lambda: QMessageBox.about(
             self, "CVFlow", tr("CVFlow – open, flow-based industrial vision platform.\n\n"
                                "Nodes are Python plugins; flows talk to PLCs over TCP/UDP/serial/Modbus."))))
@@ -902,6 +913,85 @@ class MainWindow(QMainWindow):
     def _report_bug(self) -> None:
         from .bug_report_dialog import BugReportDialog
         BugReportDialog(self).exec()
+
+    # ------------------------------------------------------------------ 检查更新
+    def schedule_update_check(self, delay_ms: int = 3000) -> None:
+        """启动后过几秒在后台查一次更新。
+
+        由 ``app.main`` 调用，不放在构造函数里：测试和脚本直接建窗口时不该去联网。
+        环境变量 ``CVFLOW_NO_UPDATE_CHECK`` 可以把它整个关掉。
+        """
+        from . import update_dialog
+        if os.environ.get("CVFLOW_NO_UPDATE_CHECK") or not update_dialog.auto_check_enabled():
+            return
+        QTimer.singleShot(delay_ms, lambda: self.check_for_updates(manual=False))
+
+    def check_for_updates(self, manual: bool = True, check=None) -> None:
+        """查一次更新。自动检查（manual=False）没查到、没查成都不出声；菜单里点的会把结果说出来。"""
+        from .. import updater
+        from .update_dialog import UpdateChecker
+        if self._update_checker is not None and self._update_checker.busy:
+            self._update_manual = self._update_manual or manual     # 正在查：等它的结果就行
+            return
+        if not manual:
+            try:
+                if not updater.load_config().enabled:
+                    return
+            except ValueError as e:
+                log.warning("检查更新：%s", e)
+                return
+        self._update_manual = manual
+        checker = UpdateChecker(self, check or updater.check)
+        checker.found.connect(self._on_update_found)
+        checker.up_to_date.connect(self._on_update_none)
+        checker.failed.connect(self._on_update_failed)
+        self._update_checker = checker
+        if manual:
+            self.statusBar().showMessage("正在检查更新…", 10000)
+        checker.start()
+
+    def _on_update_found(self, info) -> None:
+        from .update_dialog import UpdateDialog, skipped_version
+        if not self._update_manual and info.version == skipped_version():
+            return                                  # 用户说过跳过这个版本；手动检查时照常显示
+        self.statusBar().clearMessage()
+        if self._update_dialog is not None and self._update_dialog.isVisible():
+            self._update_dialog.raise_()
+            return
+        dlg = UpdateDialog(info, self)
+        dlg.install_requested.connect(self._install_update)
+        self._update_dialog = dlg
+        dlg.show()                                  # 不用 exec：弹窗不挡住正在跑的流程
+
+    def _on_update_none(self) -> None:
+        if self._update_manual:
+            from .. import __version__
+            self.statusBar().clearMessage()
+            QMessageBox.information(self, "检查更新", f"已经是最新版本（{__version__}）。")
+
+    def _on_update_failed(self, why: str) -> None:
+        log.info("检查更新没成功：%s", why)          # 没外网的电脑每次启动都走这里，不打扰用户
+        if self._update_manual:
+            self.statusBar().clearMessage()
+            QMessageBox.warning(self, "检查更新", f"没能查到更新信息。\n\n{why}")
+
+    def _install_update(self, path: str) -> None:
+        """安装包核对通过了：确认 → 启动安装向导 → 关掉自己（安装程序要覆盖正在用的文件）。"""
+        from .. import updater
+        r = QMessageBox.question(self, "安装更新",
+                                 "即将关闭 CVFlow 并打开安装向导，正在运行的流程会停止。\n现在安装吗？",
+                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if r != QMessageBox.Yes or not self._confirm_discard():
+            return
+        try:
+            updater.launch_installer(Path(path))
+        except updater.UpdateError as e:
+            QMessageBox.warning(self, "安装更新", str(e))
+            return
+        self._dirty = False                         # 上面已经问过要不要保存了，关窗口时不再问一遍
+        if self._update_dialog is not None:
+            self._update_dialog.close()
+        self.close()
 
     def toolbar_actions(self) -> list[QAction]:
         """工具栏上的全部动作（供自动化测试/脚本按文字查找）。"""

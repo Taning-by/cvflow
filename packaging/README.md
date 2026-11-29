@@ -27,7 +27,7 @@ onnxruntime 的 CUDA 后端是**单独一个 DLL**，运行时才去加载。不
   接着封装即可，**不必重新冻结**——那一步要十几分钟）
 
 ```powershell
-.\packaging\build.ps1                    # 完整构建，产出 dist\CVFlow-Setup-1.1.1-x64.exe
+.\packaging\build.ps1                    # 完整构建，产出 dist\CVFlow-Setup-1.1.2-x64.exe
 .\packaging\build.ps1 -SkipGpu           # 只打基础部分（约 530 MB），CI 用这个验证链路
 .\packaging\build.ps1 -TrimCudnn         # GPU 组件去掉 cudnn_adv64_9.dll（258 MB，RNN/注意力才用）
 .\packaging\build.ps1 -FreezeOnly        # 只做 PyInstaller，不封安装包（调试打包问题）
@@ -48,6 +48,47 @@ onnxruntime 的 CUDA 后端是**单独一个 DLL**，运行时才去加载。不
 别用你的主邮箱。源码运行时把同样的文件放到 `cvflow/bug_report.json`，或者用环境变量
 `CVFLOW_BUG_REPORT_CONFIG` 指向它。
 
+## 发布新版本（让装出去的软件提示更新）
+
+软件启动几秒后会在后台读一个很小的**版本清单** `latest.json`，发现版本号比自己大就弹窗：
+显示更新内容、带用户去下载页面，下完之后核对安装包并启动安装。没外网或连不上时安静跳过，不报错。
+
+| 东西 | 放在哪 | 说明 |
+|---|---|---|
+| 清单 `latest.json` | GitHub 仓库的 `release-info` 分支 | 这个分支里只有它一个文件，和代码分支互不相干 |
+| 安装包 | 夸克网盘 | 分享链接是要登录的网页，程序没法自己下，所以下载由用户在浏览器里完成 |
+
+发一个版本三步：
+
+```powershell
+# 1. 打包（先确认 cvflow/__init__.py 里的版本号已经改了）
+.\packaging\build.ps1
+
+# 2. 把 dist\CVFlow-Setup-<版本>-x64.exe 传到夸克，生成分享链接，有效期选"永久"
+
+# 3. 发布清单——跑完这一步，新版本就算上线了
+python tools\publish_update.py --link https://pan.quark.cn/s/xxxx --code abcd `
+    --notes "这一版改了什么" --installer dist\CVFlow-Setup-<版本>-x64.exe
+```
+
+* `--installer` 让清单带上文件大小和 SHA-256，用户下完之后软件据此核对"下回来的就是发布的那个文件"，
+  对不上不会安装。不给也能发，只是核对不了。
+* `--notes` 会原样显示在用户的弹窗里；长的话用 `--notes-file 说明.txt`。
+* 先看一眼再发：加 `--dry-run` 只打印清单不推送。
+* 链接失效了、说明写错了：用同一个版本号重跑一遍就是更新清单。
+* 脚本不会动你当前的分支和工作区，推送走的就是平时 `git push` 的那条路。
+
+用户那一头：弹窗里有"去夸克下载 / 选择已下载的安装包… / 稍后提醒 / 跳过这个版本"；
+「帮助」菜单里有「检查更新…」和「启动时自动检查更新」的开关。
+
+几件要知道的事：
+
+* **已经装出去的旧版本（1.1.1 及以前）没有这个功能**，要手动装一次新版本，之后才会自动提示。
+* 现场连不上 GitHub 就收不到提示（不会报错）。清单地址可以换：把 `update.example.json` 复制成
+  `packaging/update.json` 改好再打包，或者装完后在安装目录里放一个 `update.json`；
+  里面 `"enabled": false` 可以让某个包启动时不检查更新（内网客户）。
+* 安装走的是普通安装向导，沿用上次的安装目录和组件选择。
+
 ## 安装后的样子
 
 ```
@@ -66,8 +107,8 @@ C:\Program Files\CVFlow\          程序（只读）
 静默安装（产线批量部署）：
 
 ```powershell
-CVFlow-Setup-1.1.1-x64.exe /SILENT /DIR="C:\CVFlow"
-CVFlow-Setup-1.1.1-x64.exe /SILENT /COMPONENTS="main,examples"    # 不要 GPU 组件
+CVFlow-Setup-1.1.2-x64.exe /SILENT /DIR="C:\CVFlow"
+CVFlow-Setup-1.1.2-x64.exe /SILENT /COMPONENTS="main,examples"    # 不要 GPU 组件
 ```
 
 ## 两个 exe 的名字不能只差大小写
