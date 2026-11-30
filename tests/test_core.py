@@ -244,6 +244,32 @@ def test_solution_roundtrip(tmp_path, reg, plugins_dir):
     assert reg.has("learning.bandit_threshold")  # loaded from plugin_dirs
 
 
+def test_solution_records_the_folder_of_plugin_nodes_it_uses(tmp_path, reg):
+    """插件在别处加载过（另一个方案、启动时自动加载），这个方案只是用了它的节点：存盘时要把
+    插件所在的文件夹记进方案，否则重开软件后这个方案会因为"未知的节点类型"打不开。"""
+    plug = tmp_path / "my_plugins"; plug.mkdir()
+    (plug / "hello.py").write_text(
+        "from cvflow.core import Node, Port, DataType\n"
+        "class Hello(Node):\n    type_id='coretest.hello'; category='t'; label='hello'\n"
+        "    outputs=[Port('v', DataType.INT)]\n    def process(self, ctx, inputs):\n        return {'v': 7}\n",
+        encoding="utf-8")
+    reg.load_plugin_dir(plug)                            # 不经过任何方案
+    try:
+        sol = Solution("uses_plugin")
+        g = sol.add_flow(name="main")
+        n = g.add_node(reg.create("coretest.hello"))
+        assert sol.plugin_dirs == []
+        p = tmp_path / "sol" / "s.json"; p.parent.mkdir()
+        sol.save(p)
+        sol.save(p)                                      # 存两次也只记一条
+        assert sol.plugin_dirs == [str(plug.resolve())]
+        reg.unregister("coretest.hello")                 # 相当于重开软件：注册表里没有这个节点了
+        s2 = Solution.load(p)
+        assert reg.has("coretest.hello") and Engine(s2.flows["main"]).run().node(n.name).outputs["v"] == 7
+    finally:
+        reg.unregister("coretest.hello")
+
+
 def test_plugin_bandit_learns(reg, plugins_dir):
     reg.load_plugin_dir(plugins_dir)
     node = reg.create("learning.bandit_threshold", values={"low": 100, "high": 120, "step": 10, "epsilon": 0.0,

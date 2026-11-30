@@ -28,7 +28,7 @@ CVFlow 是一个用 Python 全栈实现的工业视觉软件雏形，对标 Visi
 给产线机器用的是安装程序，不需要装 Python：
 
 ```powershell
-CVFlow-Setup-1.1.3-x64.exe          # 双击，下一步到底
+CVFlow-Setup-1.1.4-x64.exe          # 双击，下一步到底
 ```
 
 一个安装包，**GPU 推理支持是可勾选的组件**：主程序约 530 MB（装完就能用，推理跑 CPU），
@@ -36,7 +36,7 @@ CVFlow-Setup-1.1.3-x64.exe          # 双击，下一步到底
 没有 NVIDIA 显卡的机器不勾即可，软件照常用。装完可选立即跑一次自检，当场知道 CUDA 行不行。
 
 程序装在 `C:\Program Files\CVFlow`，方案/日志/存图在 `%ProgramData%\CVFlow`（可写）。
-静默安装：`CVFlow-Setup-1.1.3-x64.exe /SILENT /DIR="C:\CVFlow"`。
+静默安装：`CVFlow-Setup-1.1.4-x64.exe /SILENT /DIR="C:\CVFlow"`。
 
 自己打包：见 [packaging/README.md](packaging/README.md)（PyInstaller + Inno Setup，一条命令）。
 
@@ -430,7 +430,9 @@ cvflow gpu 你的模型.onnx    # 实测这个模型跑在哪个后端、占多�
 
 ## 写自己的算法节点
 
-把一个 `.py` 放进插件目录（方案里的 `plugin_dirs`，或菜单 Plugins → Load plugin folder），定义 `Node` 子类即可，无需改平台代码：
+把一个 `.py` 放进插件目录（方案里的 `plugin_dirs`，或菜单「插件 → 加载插件文件夹…」），定义 `Node` 子类即可，无需改平台代码。
+
+从菜单加载过的文件夹软件会记住，以后每次启动自动加载，和开哪个方案无关；不想再自动加载的，在「插件 → 启动时自动加载的文件夹」里取消勾选。方案保存时也会把它用到的插件所在的文件夹记进 `plugin_dirs`，拷到别的电脑或用命令行跑时靠这一项找到插件。
 
 ```python
 from cvflow.core import Node, Port, Param, DataType, Overlay, Rect

@@ -216,3 +216,158 @@ def test_solution_comm_config_roundtrip(reg, tmp_path):
     mgr2 = CommManager(EventBus())
     assert mgr2.load_dict(cfg) == []
     assert "plc" in mgr2.devices and len(mgr2.receive_rules) == 1 and mgr2.send_rules[0].name == "s"
+
+
+# ============================================================ 发送：期限、断连、对端收得慢
+def _stalled_peer_events(bus):
+    seen = []
+    bus.subscribe("comm_error", lambda **k: seen.append(("error", k.get("error", ""))))
+    bus.subscribe("comm_disconnected", lambda **k: seen.append(("disconnected", k.get("reason", ""))))
+    return seen
+
+
+def _drain(sock, timeout=3.0) -> tuple[int, bool]:
+    """把对端发来的全读完。返回（字节数，是否读到了连接关闭）。"""
+    sock.settimeout(timeout)
+    total = 0
+    try:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return total, True
+            total += len(chunk)
+    except socket.timeout:
+        return total, False
+
+
+def test_tcp_send_is_not_cut_off_by_the_receive_poll_interval():
+    """对端 1 秒后才开始收：这比接收线程的 0.5 秒轮询间隔长，但远没到发送超时，报文必须完整送到。
+
+    以前 ``sendall`` 吃的是那 0.5 秒：对端半秒没收就判发送失败。
+    """
+    import threading
+    bus = EventBus()
+    mgr = CommManager(bus)
+    dev = mgr.add_device("hmi", "tcp_server", {"host": "127.0.0.1", "port": 0, "send_timeout_s": 10})
+    seen = _stalled_peer_events(bus)
+    mgr.connect_all()
+    c = socket.socket()
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    c.connect(("127.0.0.1", dev.bound_port))
+    try:
+        assert _wait(lambda: dev.client_count == 1)
+        payload = b"X" * (8 * 1024 * 1024)            # 远大于收发缓冲，发送一定会卡住等对端
+        got = {}
+
+        def late_reader():
+            time.sleep(1.0)
+            got["n"], got["closed"] = _drain(c, timeout=1.5)
+
+        t = threading.Thread(target=late_reader, daemon=True)
+        t.start()
+        assert dev.send(payload, raw=True) is True
+        t.join(15)
+        assert got["n"] == len(payload) and got["closed"] is False
+        assert dev.client_count == 1 and not seen       # 客户端还在名单里，没有报错也没有断开
+    finally:
+        mgr.shutdown()
+        c.close()
+
+
+def test_tcp_server_really_disconnects_a_client_that_stops_reading():
+    """客户端连着但一直不收：到了发送超时，服务端把这条连接**真的关掉**并报出原因。
+
+    以前是把它从名单里悄悄拿掉、连接留着：界面显示无客户端，对端却以为还连着，
+    之后的发送全部"成功"，实际一条也没送到，也没有任何报错。
+    """
+    bus = EventBus()
+    mgr = CommManager(bus)
+    dev = mgr.add_device("hmi", "tcp_server", {"host": "127.0.0.1", "port": 0, "send_timeout_s": 0.3})
+    seen = _stalled_peer_events(bus)
+    mgr.connect_all()
+    c = socket.socket()
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    c.connect(("127.0.0.1", dev.bound_port))
+    try:
+        assert _wait(lambda: dev.client_count == 1)
+        results = [dev.send(b"X" * 60000 + b"\n", raw=True) for _ in range(200) if dev.client_count]
+        assert results and results[-1] is False          # 卡住的那一次明确算失败
+        assert any(kind == "error" and "没有把数据收走" in text and "已断开" in text for kind, text in seen)
+        assert dev.client_count == 0 and not dev.peers
+        _, closed = _drain(c)
+        assert closed                                    # 对端也看到连接关了，可以重连，而不是蒙在鼓里
+    finally:
+        mgr.shutdown()
+        c.close()
+
+
+def test_tcp_client_drops_a_stalled_connection_and_reconnects_clean():
+    """视觉做客户端：对端不收数据，到了发送超时就断开重连，重连后的连接能正常发。"""
+    bus = EventBus()
+    mgr = CommManager(bus)
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    dev = mgr.add_device("plc", "tcp_client", {"host": "127.0.0.1", "port": srv.getsockname()[1],
+                                               "send_timeout_s": 0.3, "reconnect_s": 0.1})
+    seen = _stalled_peer_events(bus)
+    mgr.connect_all()
+    first, _ = srv.accept()
+    try:
+        assert _wait(lambda: dev.connected)
+        results = []
+        while dev.generation == 1 and dev.connected and len(results) < 200:
+            results.append(dev.send(b"X" * 60000 + b"\n", raw=True))
+        assert results[-1] is False
+        assert _wait(lambda: any(kind == "disconnected" and "没有把数据收走" in text
+                                 for kind, text in list(seen))), seen
+        assert all(text for _, text in seen)             # 每条报错都写了原因，没有空的
+        second, _ = srv.accept()                         # 自动重连进来的新连接
+        assert _wait(lambda: dev.connected and dev.generation == 2)
+        assert dev.send("OK\n", raw=True) is True
+        second.settimeout(3)
+        assert second.recv(100) == b"OK\n"
+        second.close()
+    finally:
+        mgr.shutdown()
+        first.close()
+        srv.close()
+
+
+def test_udp_keeps_receiving_after_a_send_to_a_closed_port():
+    """Windows 上往没人监听的端口发过一包之后，下一次 ``recvfrom`` 会抛 ConnectionResetError。
+
+    那只是"上一包没人收"，套接字本身没坏。以前接收线程在这里退出：发过一次就再也收不到报文，
+    状态却还显示已连接。Linux 上系统不报这个错，所以这里用一个替身套接字把它演出来。
+    """
+    bus = EventBus()
+    mgr = CommManager(bus)
+    dev = mgr.add_device("u", "udp", {"host": "127.0.0.1", "port": 9, "local_host": "127.0.0.1", "local_port": 0})
+    mgr.connect_all()
+
+    class ResetOnce:
+        def __init__(self, sock):
+            self._sock, self.raised = sock, False
+
+        def recvfrom(self, n):
+            if not self.raised:
+                self.raised = True
+                raise ConnectionResetError(10054, "远程主机强迫关闭了一个现有的连接")
+            return self._sock.recvfrom(n)
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+    proxy = ResetOnce(dev._sock)
+    dev._sock = proxy
+    peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        assert _wait(lambda: proxy.raised, 3)
+        peer.sendto(b"T1", ("127.0.0.1", dev.bound_port))
+        assert _wait(lambda: dev.stats["rx"] == 1), "发过一次之后接收线程不能死"
+        assert dev._thread.is_alive() and dev.connected
+    finally:
+        mgr.shutdown()
+        peer.close()
+

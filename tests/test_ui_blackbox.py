@@ -1401,6 +1401,77 @@ def test_ui_plugins_load_folder_shows_in_palette(win, modal, tmp_path, app):
     assert "插件" in win.statusBar().currentMessage()
 
 
+def _write_plugin(folder, type_id: str, label: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "node.py").write_text(
+        "from cvflow.core import Node, Port, DataType\n"
+        f"class N(Node):\n    type_id={type_id!r}; category='黑盒'; label={label!r}\n"
+        "    outputs=[Port('v', DataType.INT)]\n    def process(self, ctx, inputs):\n        return {'v': 1}\n",
+        encoding="utf-8")
+
+
+def _palette_labels(win) -> list[str]:
+    tree = win.palette.tree
+    return [tree.topLevelItem(i).child(j).text(0)
+            for i in range(tree.topLevelItemCount()) for j in range(tree.topLevelItem(i).childCount())]
+
+
+def test_ui_plugins_folder_is_still_loaded_after_restart(win, modal, settings, tmp_path, app):
+    """加载过的插件文件夹由软件自己记住：关掉重开，不保存方案、换一个方案，节点库里都还有它。"""
+    from cvflow.core import registry
+    from cvflow.ui.main_window import MainWindow
+    plug = tmp_path / "remembered"
+    _write_plugin(plug, "bbtest.remembered", "记住的节点")
+    modal.answers["getExistingDirectory"] = str(plug)
+    menu_action(win, "插件(&P)", "加载插件文件夹…").trigger(); pump(app)
+    assert "记住的节点" in _palette_labels(win)
+    win._dirty = False                                   # 用户没有保存方案就关了软件
+    win.close(); pump(app)
+    registry.unregister("bbtest.remembered")             # 新进程的注册表里没有它
+    again = MainWindow(str(DEMO))                        # 重开，而且开的是另一个方案
+    try:
+        pump(app)
+        assert registry.has("bbtest.remembered") and "记住的节点" in _palette_labels(again)
+        assert str(plug) not in again.solution.plugin_dirs          # 不是靠方案文件记的
+        # 插件菜单里看得到这个文件夹；取消勾选后，下次启动不再加载
+        sub = menu_action(again, "插件(&P)", "启动时自动加载的文件夹").menu()
+        sub.aboutToShow.emit(); pump(app)
+        assert [a.text() for a in sub.actions()] == [str(plug.resolve())]
+        sub.actions()[0].trigger(); pump(app)
+        assert "下次启动不再自动加载" in again.statusBar().currentMessage()
+        sub.aboutToShow.emit(); pump(app)
+        assert [a.text() for a in sub.actions()] == ["（无）"]
+    finally:
+        again._dirty = False
+        again.close(); pump(app)
+        registry.unregister("bbtest.remembered")
+    third = MainWindow(str(DEMO))
+    try:
+        assert not registry.has("bbtest.remembered")
+    finally:
+        third.close(); pump(app)
+
+
+def test_ui_startup_gives_an_empty_solution_when_the_last_one_cannot_open(app, settings, modal, tmp_path):
+    """上次的方案打不开（比如用到的插件文件夹没了）：弹窗说明原因，然后给一个空方案。
+
+    以前窗口里就没有方案了，「加载插件文件夹」点了也没反应，想把插件补回来都做不到。
+    """
+    from cvflow.ui.main_window import MainWindow
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"format": 1, "name": "bad", "flows": [
+        {"name": "main", "nodes": [{"id": "n1", "type": "nowhere.missing", "name": "x"}], "links": []}]}),
+        encoding="utf-8")
+    settings.setValue("last_file", str(bad))
+    w = MainWindow()
+    try:
+        pump(app)
+        assert any("未知的节点类型" in t for t in modal.texts("critical"))
+        assert w.solution is not None and list(w.solution.flows) == ["main"] and w.solution.path is None
+    finally:
+        w.close(); pump(app)
+
+
 # =============================================================== 帮助
 def test_ui_help_about(win, modal, app):
     menu_action(win, "帮助(&H)", "关于").trigger(); pump(app)

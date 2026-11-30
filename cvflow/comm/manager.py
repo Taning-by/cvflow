@@ -1173,6 +1173,8 @@ class CommManager:
             self.log.add("sys", dev.name, "", note=f"发送规则「{rule.name}」：原连接已断开，丢弃本次结果")
             return
         peer = payload.get("peer", "") if rule.target == "origin" else ""
+        if peer and payload.get("device_id") and payload.get("device_id") != dev.id:
+            peer = ""        # 触发来自另一台设备：这台设备上没有"来源对端"，按它的默认发送对象发
         if peer and peer not in dev.peers:
             self.log.add("err", dev.name, peer, note=f"发送规则「{rule.name}」：来源对端已断开")
             peer = ""

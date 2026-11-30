@@ -3,11 +3,11 @@
 装出去的软件启动时会去读这个分支上的 latest.json，发现版本号比自己大就弹窗提示用户更新。
 所以**跑完这个脚本，新版本就算上线了**。完整的发版步骤：
 
-    1. 在 Windows 上打包        .\\packaging\\build.ps1          → dist\\CVFlow-Setup-1.1.3-x64.exe
+    1. 在 Windows 上打包        .\\packaging\\build.ps1          → dist\\CVFlow-Setup-1.1.4-x64.exe
     2. 把安装包传到夸克网盘，生成分享链接（有效期选"永久"）
     3. 发布清单
        python tools/publish_update.py --link https://pan.quark.cn/s/xxxx --code abcd ^
-              --notes "这一版改了什么" --installer dist\\CVFlow-Setup-1.1.3-x64.exe
+              --notes "这一版改了什么" --installer dist\\CVFlow-Setup-1.1.4-x64.exe
 
 几个参数：
 

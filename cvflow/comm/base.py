@@ -258,6 +258,25 @@ class CommDevice(ABC):
             self._error(f"发送失败：{e}")
             return False
 
+    def find_peer(self, ref: str) -> str:
+        """把用户填的对端对到**现在连着的**那个对端，返回它的 id；对不上返回空串。
+
+        可以填完整的 ``ip:端口``，也可以只填 IP。TCP 客户端每次重连都会换一个本地端口，
+        原样比对的话，对端一重连，之前选好的 ``192.168.0.20:51234`` 就再也对不上了。
+        所以原样找不到时退一步按 IP 找：这个 IP 只连着一个就是它，连着多个取最近通信的那个。
+        """
+        ref = str(ref or "").strip()
+        peers = list(self.peers.values())
+        if not ref or not peers:
+            return ""
+        if any(p.id == ref for p in peers):
+            return ref
+        host = ref.rpartition(":")[0] if ":" in ref else ref
+        same = [p for p in peers if ":" in p.id and p.id.rpartition(":")[0] == host]
+        if not same:
+            return ""
+        return max(same, key=lambda p: max(p.last_rx, p.last_tx, p.since)).id
+
     def _resolve_peer(self, peer: str | Peer | None) -> Peer | None:
         if peer is None or peer == "":
             return None

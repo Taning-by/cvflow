@@ -134,6 +134,60 @@ def test_node_send_hex_mode_and_dead_peer(h):
     assert r.node_results[tx.id].status.value == "error" and "已断开" in r.node_results[tx.id].error
 
 
+def test_node_send_on_another_device_than_the_one_that_triggered(h):
+    """设备 A 触发流程，发送报文节点发到设备 B：B 上没有"来源对端"，按 B 的默认对象发出去。
+
+    以前节点拿 A 的对端去 B 上找，找不到就报"来源对端已断开，未发送"——B 的连接明明是好的。
+    """
+    srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+    a = h.mgr.add_device("A", "tcp_server", {"host": "127.0.0.1", "port": 0})
+    b = h.mgr.add_device("B", "tcp_client", {"host": "127.0.0.1", "port": srv.getsockname()[1]})
+    tx = node(h, "comm.send", "tx", device=b.id, template="RESULT,{request_id}")      # target 默认 origin
+    h.mgr.add_receive_rule(ReceiveRule(name="r", device=a.id, match="startswith", pattern="T", flow="main"))
+    h.mgr.add_send_rule(SendRule(name="s", device=b.id, flow="main", template="RULE\n", target="origin"))
+    h.mgr.connect_all()
+    h.runner.start()
+    at_b, _ = srv.accept(); at_b.settimeout(3)
+    ca = socket.create_connection(("127.0.0.1", a.bound_port), timeout=3)
+    try:
+        assert _wait(lambda: a.client_count == 1 and b.connected)
+        ca.sendall(b"T1\n")
+        got = b""
+        while got.count(b"\n") < 2:
+            got += at_b.recv(100)
+        assert got == b"RESULT,0\nRULE\n"              # 节点和发送规则都送到了 B 的对端
+        assert h.runner.last_result.node_results[tx.id].error == ""
+        assert not [e for e in h.mgr.log.entries() if e["dir"] == "err"], h.mgr.log.entries()
+    finally:
+        ca.close(); at_b.close(); srv.close()
+
+
+def test_node_send_pinned_peer_is_found_again_after_the_client_reconnects(h):
+    """「指定对端」里选的是 ip:端口，而客户端每次重连都换端口：按 IP 仍然要找得到它。"""
+    dev = h.mgr.add_device("plc", "tcp_server", {"host": "127.0.0.1", "port": 0})
+    h.mgr.connect_all()
+    c = socket.create_connection(("127.0.0.1", dev.bound_port), timeout=3)
+    assert _wait(lambda: dev.client_count == 1)
+    pinned = next(iter(dev.peers))
+    tx = node(h, "comm.send", "tx", device=dev.id, template="R", peer=pinned)
+    assert h.run().node_results[tx.id].outputs["sent"] is True
+    assert c.recv(100) == b"R\n"
+    c.close()
+    assert _wait(lambda: dev.client_count == 0)
+    c = socket.create_connection(("127.0.0.1", dev.bound_port), timeout=3)   # 重连：端口变了
+    try:
+        assert _wait(lambda: dev.client_count == 1) and pinned not in dev.peers
+        r = h.run()
+        assert r.node_results[tx.id].error == "" and c.recv(100) == b"R\n"
+        tx.set("peer", "127.0.0.1")                      # 只填 IP 也行
+        assert h.run().node_results[tx.id].outputs["sent"] is True and c.recv(100) == b"R\n"
+        tx.set("peer", "10.9.8.7:1")                     # 真没连着的对端：报错说清楚是哪个、现在连着谁
+        err = h.run().node_results[tx.id].error
+        assert "指定的对端 10.9.8.7:1 现在没有连着" in err and next(iter(dev.peers)) in err
+    finally:
+        c.close()
+
+
 def test_node_parse_uses_frozen_trigger_fields(h):
     h.mgr.add_parse_rule(ParseRule(name="req", kind="delimited", to_variables=False, fields=[
         ParseField(name="cmd", index=0), ParseField(name="request_id", index=1, dtype="int")]))

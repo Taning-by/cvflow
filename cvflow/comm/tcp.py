@@ -9,6 +9,9 @@ TCP 服务端支持按客户端发送：``send(data, peer="192.168.0.20:51234")`
 
 UDP 记住每个来源地址，``send(data, peer=...)`` 回到来源；``reply_to_source`` 打开时，
 不指定对端的发送也会回到最近一次的来源，而不是配置里的固定目标。
+
+发送和接收用的是同一个套接字，但**期限各管各的**：套接字上那 0.5 秒超时只是让接收线程定时醒来
+（看看要不要停、有没有半条报文攒太久），发送的期限是设备配置里的「发送超时」，见 ``_send_all``。
 """
 from __future__ import annotations
 
@@ -20,6 +23,56 @@ from .base import CommDevice, CommError, Peer
 from .framing import Framer
 
 
+#: 接收线程每隔这么久醒一次。只管接收轮询，**不是**发送期限
+_POLL_S = 0.5
+
+_SEND_TIMEOUT_FIELD = ("send_timeout_s", "float", "发送超时（秒）", 3.0,
+                       "对端一直不把数据收走时，一条报文最多等这么久；超过就断开这条连接")
+
+
+class SendStalled(CommError):
+    """对端迟迟不收数据，报文没能在期限内发完。``sent`` 是已经发出去的字节数。"""
+
+    def __init__(self, sent: int, total: int, timeout: float) -> None:
+        self.sent, self.total = sent, total
+        done = "一个字节也没发出去" if not sent else f"只发出 {sent}/{total} 字节"
+        super().__init__(f"对端 {timeout:g} 秒没有把数据收走（网线断了，或对端程序没在读），"
+                         f"这条报文{done}")
+
+
+def _send_all(sock: socket.socket, data: bytes, timeout: float) -> None:
+    """把一条报文完整发出去，最多等 ``timeout`` 秒。
+
+    以前这里直接 ``sock.sendall``，吃的是套接字上给接收轮询用的 0.5 秒超时：对端半秒没把数据
+    收走就算发送失败，报文还可能已经发出去一半，后面的报文接在半条报文后面，对端全部解析错位。
+    服务端广播时更糟——这一下超时被当成"客户端已断开"，客户端从名单里悄悄拿掉，连接却没关：
+    界面显示无客户端，对端以为还连着，之后的结果一条也发不过去。
+
+    现在每次 ``send`` 仍然最多等 0.5 秒（套接字的超时），但整条报文的期限是 ``timeout``；
+    到期还没发完就抛 ``SendStalled``，由调用方把这条连接**真的断开**。
+    """
+    view, sent = memoryview(data), 0
+    deadline = time.monotonic() + max(0.0, timeout)
+    while sent < len(view):
+        try:
+            sent += sock.send(view[sent:])
+        except (socket.timeout, BlockingIOError, InterruptedError):
+            if time.monotonic() >= deadline:
+                raise SendStalled(sent, len(view), timeout) from None
+
+
+def _hang_up(sock: socket.socket) -> None:
+    """挂断一条连接：对端立刻知道，正阻塞在 ``recv`` 上的接收线程也立刻醒来。
+
+    这里只挂断、不 ``close``——套接字归接收线程所有，由它醒来后收尾并关闭。别的线程直接关掉
+    一个正在被 ``recv`` 等着的套接字，接收线程要等到下一次轮询才发现。
+    """
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass                       # 连接已经不在了，接收线程自己会发现
+
+
 class TcpClientDevice(CommDevice):
     kind = "tcp_client"
     role = "client"
@@ -27,6 +80,7 @@ class TcpClientDevice(CommDevice):
         ("host", "string", "目标地址", "127.0.0.1", "对端 IP 或主机名"),
         ("port", "int", "目标端口", 5000, ""),
         ("heartbeat_text", "string", "心跳报文", "HB\\n", "按心跳间隔发送，让对端知道视觉在线"),
+        _SEND_TIMEOUT_FIELD,
     ]
 
     def __init__(self, name, config=None, bus=None, device_id=None, enabled=True):
@@ -34,6 +88,11 @@ class TcpClientDevice(CommDevice):
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._abort = ""              # 发送那边主动断开连接时留下的原因，接收线程收尾时用
+
+    @property
+    def send_timeout(self) -> float:
+        return max(0.1, self.cfg_float("send_timeout_s", 3.0))
 
     def connect(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -66,9 +125,9 @@ class TcpClientDevice(CommDevice):
                 s = socket.create_connection((self.config["host"], self.cfg_int("port", 5000)),
                                              timeout=self.connect_timeout)
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                s.settimeout(0.5)
+                s.settimeout(_POLL_S)
                 with self._lock:
-                    self._sock = s
+                    self._sock, self._abort = s, ""
                 self.reset_framer()
                 peer = self._add_peer(f"{self.config['host']}:{self.config.get('port')}")
                 self._set_connected(True)
@@ -83,17 +142,27 @@ class TcpClientDevice(CommDevice):
                     self._feed(data, peer)
             except (OSError, ConnectionError) as e:
                 if not self._stop.is_set():
+                    # 是发送那边因为发不出去主动断的：写它留下的原因，而不是一句"对端关闭了连接"
+                    reason = self._abort or str(e)      # _abort 留到下次连上时再清，见 _send_bytes
                     if self.connected or not self.last_error:
-                        self._error(f"{e}")
-                    self._close(str(e))
+                        self._error(reason)
+                    self._close(reason)
                     if not self.auto_reconnect:
                         return
                     self._stop.wait(self.reconnect_interval)
 
     def _send_bytes(self, data: bytes, peer: Peer | None = None) -> None:
-        if self._sock is None:
+        sock = self._sock
+        if sock is None or self._abort:      # _abort：刚因为发不出去挂断了，接收线程还没来得及收尾
             raise CommError("未连接")
-        self._sock.sendall(data)
+        try:
+            _send_all(sock, data, self.send_timeout)
+        except SendStalled as e:
+            # 发不出去的连接不能留着：线上可能已经有半条报文，留着只会让后面的全部错位。
+            # 挂断后接收线程按「自动重连」重新连，连上就是一条干净的连接
+            self._abort = f"{e}，已断开重连"
+            _hang_up(sock)
+            raise CommError(self._abort) from None
 
     def test_connection(self) -> tuple[bool, str]:
         host, port = self.config["host"], self.cfg_int("port", 5000)
@@ -126,6 +195,7 @@ class TcpServerDevice(CommDevice):
         ("default_target", "enum:broadcast,last,none", "不指定对端时发给谁", "broadcast",
          "broadcast 广播给所有客户端；last 只发给最近通信的那个；none 不发并计一次丢弃"),
         ("heartbeat_text", "string", "心跳报文", "HB\\n", "按心跳间隔广播"),
+        _SEND_TIMEOUT_FIELD,
     ]
 
     def __init__(self, name, config=None, bus=None, device_id=None, enabled=True):
@@ -137,6 +207,10 @@ class TcpServerDevice(CommDevice):
         self._stop = threading.Event()
 
     # ---- 状态 ----
+    @property
+    def send_timeout(self) -> float:
+        return max(0.1, self.cfg_float("send_timeout_s", 3.0))
+
     @property
     def client_count(self) -> int:
         return len(self._clients)
@@ -228,7 +302,7 @@ class TcpServerDevice(CommDevice):
                     pass
                 continue
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            conn.settimeout(0.5)
+            conn.settimeout(_POLL_S)
             pid = f"{addr[0]}:{addr[1]}"
             peer = self._add_peer(pid, pid)
             client = _Client(conn, peer, Framer(self.framing))
@@ -251,8 +325,8 @@ class TcpServerDevice(CommDevice):
                     break
                 if not data:
                     break
-                with self._lock:
-                    self._last_peer = client.peer.id
+                # 不拿设备锁：发送时锁是一直占着的，对端收得慢的话接收线程会被一起拖住
+                self._last_peer = client.peer.id
                 if not self.byte_stream:
                     self._dispatch_rx(data, client.peer)
                     continue
@@ -262,20 +336,43 @@ class TcpServerDevice(CommDevice):
                 for frame in frames:
                     self._dispatch_rx(frame, client.peer)
         finally:
-            with self._lock:
-                self._clients.pop(client.peer.id, None)
-            self._drop_peer(client.peer.id)
+            self._forget(client)
             try:
                 client.sock.close()
             except OSError:
                 pass
+
+    def _forget(self, client: _Client) -> None:
+        """把一个客户端从名单里拿掉（只拿它自己：同一个地址重连进来的新连接不能被误删）。"""
+        with self._lock:
+            if self._clients.get(client.peer.id) is client:
+                del self._clients[client.peer.id]
+                self._drop_peer(client.peer.id)
+
+    def _send_to(self, client: _Client, data: bytes) -> None:
+        """发给一个客户端。发不出去就把这条连接**真的关掉**并说明原因。
+
+        名单和连接必须一致：以前发送失败只把客户端从名单里拿掉、连接留着，于是界面显示
+        "无客户端"，对端却以为还连着，它发来的触发照常进来，回给它的结果一条也发不出去。
+        """
+        try:
+            _send_all(client.sock, data, self.send_timeout)
+        except OSError as e:               # SendStalled 不是 OSError，走下面那一支
+            reason = f"客户端 {client.peer.id} 的连接已失效（{e}），已断开"
+        except SendStalled as e:
+            reason = f"客户端 {client.peer.id}：{e}，已断开这条连接"
+        else:
+            return
+        self._forget(client)
+        _hang_up(client.sock)
+        raise CommError(reason)
 
     def _send_bytes(self, data: bytes, peer: Peer | None = None) -> None:
         if peer is not None:
             client = self._clients.get(peer.id)
             if client is None:
                 raise CommError(f"客户端 {peer.id} 已断开")
-            client.sock.sendall(data)
+            self._send_to(client, data)
             return
         target = str(self.config.get("default_target", "broadcast"))
         if target == "none" or not self._clients:
@@ -286,18 +383,21 @@ class TcpServerDevice(CommDevice):
             if client is None:
                 self.stats["dropped"] += 1
                 return
-            client.sock.sendall(data)
+            self._send_to(client, data)
             return
-        dead = []
-        for pid, client in list(self._clients.items()):
+        failed: list[str] = []
+        delivered = 0
+        for client in list(self._clients.values()):
             try:
-                client.sock.sendall(data)
+                self._send_to(client, data)
                 client.peer.tx += 1
-            except OSError:
-                dead.append(pid)
-        for pid in dead:
-            self._clients.pop(pid, None)
-            self._drop_peer(pid)
+                delivered += 1
+            except CommError as e:
+                failed.append(str(e))
+        if failed and not delivered:
+            raise CommError("；".join(failed))       # 一个也没送到：这次发送算失败
+        for msg in failed:                            # 有人收到了：发送算成功，掉队的单独报出来
+            self._error(msg)
 
     def info(self):
         d = super().info()
@@ -375,6 +475,12 @@ class UdpDevice(CommDevice):
             try:
                 data, addr = self._sock.recvfrom(65535)
             except socket.timeout:
+                continue
+            except ConnectionResetError:
+                # Windows：上一次 sendto 发到了没人监听的端口，对方回了"端口不可达"，系统把它记在
+                # 这个套接字上，下一次 recvfrom 就抛这个错。UDP 没有连接，套接字本身是好的——
+                # 以前在这里退出了接收线程，于是**发过一次之后就再也收不到任何报文**，状态却还是已连接
+                self.stats["dropped"] += 1
                 continue
             except OSError:
                 break

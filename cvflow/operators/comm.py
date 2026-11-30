@@ -112,7 +112,8 @@ class CommSend(Node):
               Param("target", "origin", "enum", choices=["origin", "default", "broadcast"],
                     description="origin 回复本次请求的来源客户端"),
               Param("peer", "", "choice", options="comm.peers", advanced=True,
-                    description="指定对端（填了就优先于上面的选择）")]
+                    description="指定对端（填了就优先于上面的选择）。可以只填 IP："
+                                "客户端重连后端口会变，按 IP 仍然找得到")]
 
     def process(self, ctx, inputs):
         from ..comm.framing import parse_hex, unescape
@@ -136,14 +137,32 @@ class CommSend(Node):
                 raise NodeError(str(e)) from None
         else:
             data = text.encode(dev.encoding, errors="replace") + unescape(str(self.get("append") or ""))
-        peer = str(self.get("peer") or "")
-        if not peer and self.get("target") == "origin":
-            peer = str(payload.get("peer") or "")
-        if self.get("target") == "broadcast":
-            peer = ""
-        if peer and peer not in dev.peers:
-            raise NodeError(f"来源对端 {peer} 已断开，未发送")
-        return {"sent": bool(dev.send(data, peer=peer or None, raw=True))}
+        return {"sent": bool(dev.send(data, peer=self._peer(dev, payload) or None, raw=True))}
+
+    def _peer(self, dev, payload: dict) -> str:
+        """这次发给谁：返回对端 id，空串表示按设备自己的默认发送对象。"""
+        target = self.get("target")
+        if target == "broadcast":
+            return ""
+        pinned = str(self.get("peer") or "").strip()
+        if pinned:
+            found = dev.find_peer(pinned)
+            if not found:
+                now = "、".join(dev.peers) or "一个对端也没连着"
+                raise NodeError(f"指定的对端 {pinned} 现在没有连着（设备「{dev.name}」当前：{now}），未发送")
+            return found
+        if target != "origin":
+            return ""
+        origin = str(payload.get("peer") or "")
+        source = payload.get("device_id")
+        if not origin or (source and source != dev.id):
+            # 本次运行不是这台设备触发的（别的设备触发、相机来图、手动运行）：这台设备上
+            # 没有"来源对端"可回，按它的默认发送对象发。以前这里拿别的设备的对端来这台设备上找，
+            # 找不到就报"来源对端已断开"——连接明明好好的
+            return ""
+        if origin not in dev.peers:
+            raise NodeError(f"来源对端 {origin} 已断开，未发送")
+        return origin
 
 
 @register

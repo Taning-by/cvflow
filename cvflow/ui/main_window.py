@@ -113,14 +113,17 @@ class MainWindow(QMainWindow):
             self._default_docks = True          # 没有保存过布局：显示时按窗口高度给一次默认尺寸
         self._restore_center_layout(s)
 
+        self._load_remembered_plugins()      # 先于打开方案：方案里可能用着这些插件节点
         if solution_path:
             self.open_solution(solution_path)
         else:
             last = str(s.value("last_file", "") or "")
             if last and Path(last).is_file():
                 self.open_solution(last)
-            else:
-                self.new_solution()
+        if self.solution is None:
+            # 没有上次的方案，或者它打不开（已经弹窗说明原因）：给一个空方案，
+            # 否则窗口里没有方案，连「加载插件文件夹」都点了没反应
+            self.new_solution()
 
     # ------------------------------------------------------------------ UI construction
     def _build_ui(self) -> None:
@@ -896,6 +899,8 @@ class MainWindow(QMainWindow):
         p = m.addMenu(tr("&Plugins"))
         p.addAction(QAction(tr("Load plugin folder…"), self, triggered=self._load_plugin_dir))
         p.addAction(QAction(tr("Reload plugins"), self, triggered=self._reload_plugins))
+        self.plugin_dirs_menu = p.addMenu(tr("Folders loaded at startup"))
+        self.plugin_dirs_menu.aboutToShow.connect(self._fill_plugin_dirs_menu)
         h = m.addMenu(tr("&Help"))
         h.addAction(QAction(tr("Report a bug…"), self, triggered=self._report_bug))
         h.addAction(QAction("检查更新…", self, triggered=lambda: self.check_for_updates(manual=True)))
@@ -1709,11 +1714,54 @@ class MainWindow(QMainWindow):
         self._mark_dirty()
 
     # ------------------------------------------------------------------ plugins
+    # 插件文件夹记在两个地方：
+    #   · 软件自己（QSettings 的 plugin_dirs）——加载过一次，以后每次启动都自动加载，和开哪个方案无关；
+    #   · 方案文件（Solution.plugin_dirs）——方案拷到别的电脑、或用命令行跑时，靠它找到插件。
+    # 以前只有后者：没存方案、新建方案、换一个方案，重开软件后插件就没了，得重新导入。
+    @staticmethod
+    def _remembered_plugin_dirs() -> list[str]:
+        v = QSettings().value("plugin_dirs", [])
+        if isinstance(v, str):
+            v = [v]
+        return [str(d) for d in (v or []) if d]
+
+    def _remember_plugin_dir(self, d: str) -> None:
+        d = str(Path(d).resolve())
+        dirs = self._remembered_plugin_dirs()
+        if d not in dirs:
+            QSettings().setValue("plugin_dirs", dirs + [d])
+
+    def _forget_plugin_dir(self, d: str) -> None:
+        QSettings().setValue("plugin_dirs", [x for x in self._remembered_plugin_dirs() if x != d])
+        self.statusBar().showMessage(tr("{d} will not be loaded at the next start").format(d=d), 6000)
+
+    def _load_remembered_plugins(self) -> int:
+        """启动时把记住的插件文件夹都加载一遍。文件夹暂时不在（U 盘、网络盘）就跳过，不从名单里删。"""
+        n = 0
+        for d in self._remembered_plugin_dirs():
+            n += len(registry.load_plugin_dir(d))
+        return n
+
+    def _fill_plugin_dirs_menu(self) -> None:
+        self.plugin_dirs_menu.clear()
+        dirs = self._remembered_plugin_dirs()
+        if not dirs:
+            self.plugin_dirs_menu.addAction(tr("(none)")).setEnabled(False)
+            return
+        for d in dirs:
+            missing = "" if Path(d).is_dir() else tr(" (folder not found)")
+            # 挂在子菜单名下：下次重填时 clear() 会把它一起释放，不会越攒越多
+            a = QAction(d + missing, self.plugin_dirs_menu, checkable=True, checked=True)
+            a.setToolTip(tr("Uncheck to stop loading this folder at startup"))
+            a.triggered.connect(lambda checked=False, x=d: self._forget_plugin_dir(x))
+            self.plugin_dirs_menu.addAction(a)
+
     def _load_plugin_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, tr("Plugin folder"))
         if not d or not self.solution:
             return
         found = registry.load_plugin_dir(d)
+        self._remember_plugin_dir(d)
         if d not in self.solution.plugin_dirs:
             self.solution.plugin_dirs.append(d)
             self._mark_dirty()
@@ -1723,10 +1771,13 @@ class MainWindow(QMainWindow):
     def _reload_plugins(self) -> None:
         if not self.solution:
             return
-        n = 0
         base = self.solution.path.parent if self.solution.path else Path.cwd()
-        for d in self.solution.plugin_dirs:
+        dirs: list[Path] = []
+        for d in list(self.solution.plugin_dirs) + self._remembered_plugin_dirs():
             p = Path(d)
-            n += len(registry.load_plugin_dir(p if p.is_absolute() else base / p))
+            p = (p if p.is_absolute() else base / p).resolve()
+            if p not in dirs:
+                dirs.append(p)
+        n = sum(len(registry.load_plugin_dir(p)) for p in dirs)
         self.palette.reload()
         self.statusBar().showMessage(tr("reloaded {n} plugin node type(s)").format(n=n), 5000)

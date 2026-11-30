@@ -540,8 +540,29 @@ class Solution:
         self.plugin_dirs = [paths.make_relative((old / d).resolve(), new_dir) if not Path(d).is_absolute() else d
                             for d in self.plugin_dirs]
 
+    def note_plugin_dirs(self, reg: NodeRegistry | None = None) -> None:
+        """方案里用到的插件节点，它们所在的文件夹都记进 ``plugin_dirs``。
+
+        插件一旦加载就对整个软件生效（节点注册表是全局的）：在方案 A 里加载过，新建或另开的
+        方案 B 也能直接拖这些节点来用，但 B 自己并没有记这个文件夹。以前这样存下来的 B，
+        重开软件后会因为"未知的节点类型"根本打不开。存盘前补上，方案文件就是自足的。
+        """
+        reg = reg or default_registry
+        base = paths.base_dir()
+        known = {(Path(d) if Path(d).is_absolute() else base / d).resolve() for d in self.plugin_dirs}
+        for g in self.flows.values():
+            for node in g.nodes.values():
+                src = reg.source_of(node.type_id)
+                if not src or src == "builtin":
+                    continue
+                folder = Path(src).resolve().parent
+                if folder not in known:
+                    known.add(folder)
+                    self.plugin_dirs.append(str(folder))
+
     def save(self, path: str | Path) -> None:
         path = Path(path).resolve()
+        self.note_plugin_dirs()
         self.rebase(path.parent)
         path.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
         self.path = path
