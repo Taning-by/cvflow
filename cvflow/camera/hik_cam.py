@@ -292,6 +292,7 @@ class HikCamera(Camera):
     """``source`` 可以是序列号、IP、用户自定义名或枚举索引。"""
 
     kind = "hik"
+    exclusive = True
 
     def __init__(self, name: str, config=None) -> None:
         super().__init__(name, config)
@@ -317,6 +318,12 @@ class HikCamera(Camera):
         if not infos:
             raise CameraError("MVS：未发现任何相机")
         info = self._select(mv, infos)
+        sp = info.SpecialInfo
+        gige = info.nTLayerType == mv.MV_GIGE_DEVICE
+        with self._own_device(_cstr((sp.stGigEInfo if gige else sp.stUsb3VInfo).chSerialNumber)):
+            self._open_device(mv, info)
+
+    def _open_device(self, mv, info) -> None:
         cam = mv.MvCamera()
         if cam.MV_CC_CreateHandle(info) != 0:
             raise CameraError("MVS：创建句柄失败")

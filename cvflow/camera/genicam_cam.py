@@ -95,6 +95,7 @@ def _pick(infos, source) -> int:
 
 class GenICamCamera(Camera):
     kind = "genicam"
+    exclusive = True
 
     def __init__(self, name: str, config=None) -> None:
         super().__init__(name, config)
@@ -111,6 +112,10 @@ class GenICamCamera(Camera):
         if not cti:
             raise CameraError("GenICam 相机：必须配置 'cti'（GenTL 驱动路径）")
         _ensure_dll_dir(cti)
+        with self._own_device(f"{cti}|{self.config.get('source', '')}"):
+            self._open_device(Harvester, cti)
+
+    def _open_device(self, Harvester, cti) -> None:
         self._h = h = Harvester()
         try:
             h.add_file(str(cti))

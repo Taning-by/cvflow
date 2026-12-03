@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from typing import Any
 
 import numpy as np
@@ -21,8 +22,25 @@ class CameraError(Exception):
     pass
 
 
+class CameraBusy(CameraError):
+    """这台实体相机正被本软件里的另一个相机名开着，而这次打开说好了不去抢。"""
+
+
+class ListenerConflict(CameraError):
+    """两个硬触发节点守着同一台相机：一帧只能进一条流程，后来的那个不让守。"""
+
+
+#: 实体相机（类型, 序列号）→ 最近打开它的 Camera。厂商 SDK 是独占打开的，同一台相机在方案里可以有
+#: 几个相机名（生产流程一个、标定流程一个，曝光触发各不相同），谁要用就由谁接手（见 _own_device）
+_holders: dict[tuple[str, str], "Camera"] = {}
+_device_locks: dict[tuple[str, str], threading.RLock] = {}
+_table_lock = threading.Lock()
+
+
 class Camera(ABC):
     kind: str = ""
+    #: 厂商 SDK 独占打开：设置完全一样的几个相机名共用一个句柄（见 CameraManager.get_or_create）
+    exclusive: bool = False
 
     def __init__(self, name: str, config: dict[str, Any] | None = None) -> None:
         self.name = name
@@ -30,6 +48,94 @@ class Camera(ABC):
         self.is_open = False
         self._frame_id = 0
         self._lock = threading.RLock()
+        self.only_if_free = False            # 打开时发现别的相机名正开着这台，就报 CameraBusy，不去抢
+        # 守着这台相机等硬触发的节点。记节点本身而不是 id：复制出来的流程，节点 id 可能相同
+        self.listener: Any = None
+        self._borrowed = False               # 是从守帧的相机手里借来的，取完这一帧要还
+        self._wanted = 0
+        self._wanted_lock = threading.Lock()
+
+    # ---- 同一台实体相机的交接 ----
+    @contextmanager
+    def _own_device(self, ident: str):
+        """各后端把"打开设备"放在这里面做：先让开着同一台实体相机的那个关掉，再打开。"""
+        if not ident:                        # 认不出是哪一台，没法判断是不是同一台
+            yield
+            return
+        key = (self.kind, ident)
+        with _table_lock:
+            lock = _device_locks.setdefault(key, threading.RLock())
+        with lock:
+            holder = _holders.get(key)
+            if holder is not None and holder is not self and holder.is_open:
+                if self.only_if_free:
+                    raise CameraBusy(f"相机 {ident} 正由本软件里的相机名 {holder.name!r} 使用")
+                if self.listener is not None and holder.listener is not None:
+                    raise ListenerConflict(
+                        f"相机 {ident} 已经由相机名 {holder.name!r} 守着等硬触发，{self.name!r} 不能同时守。"
+                        f"请把其中一个节点的“来图自动运行”关掉，改由通信触发")
+                borrowed = holder.listener is not None
+                holder._hand_over(self.name)
+                self._borrowed = borrowed
+            yield
+            _holders[key] = self
+
+    def _hand_over(self, to: str) -> None:
+        """等手上这一帧取完就关掉，把实体相机让给 ``to``。"""
+        with self.wanting():
+            # 不能一直死等 _lock：对方可能自己关了、正拿着 _lock 排队等重新打开，那样会互相等
+            while self.is_open:
+                if not self._lock.acquire(timeout=0.1):
+                    continue
+                try:
+                    if self.is_open:
+                        self.close()
+                        log.info("同一台相机换人用：%s 关闭，交给 %s", self.name, to)
+                finally:
+                    self._lock.release()
+
+    @contextmanager
+    def wanting(self):
+        """声明有人等着用。守帧线程一直在取图，看到 ``wanted`` 就先让开，否则别人抢不到锁。"""
+        with self._wanted_lock:
+            self._wanted += 1
+        try:
+            yield
+        finally:
+            with self._wanted_lock:
+                self._wanted -= 1
+
+    @property
+    def wanted(self) -> bool:
+        return self._wanted > 0
+
+    @contextmanager
+    def session(self):
+        """流程主动取一帧的全过程（软触发 + 取图），中途不会被别人接手；借来的用完就还。"""
+        with self.wanting(), self._lock:
+            try:
+                yield self
+            finally:
+                if self._borrowed:
+                    self._borrowed = False
+                    self.close()
+
+    def open_if_free(self) -> bool:
+        """没人在用才打开。别的相机名正开着同一台时返回 False，等真正取图时再接手。"""
+        if self.is_open:
+            return True
+        with self._lock:
+            if self.is_open:
+                return True
+            self.only_if_free = True
+            try:
+                self.open()
+                return True
+            except CameraBusy as e:
+                log.info("相机 %s 先不打开：%s。运行到取图时再接手", self.name, e)
+                return False
+            finally:
+                self.only_if_free = False
 
     # ---- lifecycle ----
     @abstractmethod

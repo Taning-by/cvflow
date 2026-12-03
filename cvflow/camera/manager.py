@@ -84,6 +84,7 @@ def test_camera(kind: str, source: str, config: dict[str, Any] | None = None) ->
         cam = create_camera(kind, "_test", {"source": source, **(config or {})})
     except CameraError as e:
         return False, str(e)
+    cam.only_if_free = True                 # 只是测一下，不能把运行中的流程正用着的相机抢过来
     ok, msg = cam.test_connection()
     msgs.append(msg)
     return ok, "；".join(msgs)
@@ -122,19 +123,33 @@ class CameraManager:
         节点共用一个相机名**时，它们会轮流把对方的相机关掉重开——每次取图多花一次开相机的时间
         （厂商 SDK 要一秒左右），拿到的还总是相机刚打开的第一帧。这种情况流程照样能跑，
         所以必须说出来。
+
+        反过来，**相机名不同但类型和设置完全一样**（标定流程复制了生产流程的相机节点、改了个名）
+        指的就是同一台相机，直接共用已有的那个，不再打开第二次。设置不同的几个相机名指着
+        同一台实体相机时，由 ``Camera._own_device`` 在打开时交接。
         """
         with self._lock:
             cam = self._cams.get(name)
             if cam is not None and (cam.kind != kind or cam.config != dict(config or {})):
                 self._note_clash(name, cam, kind, dict(config or {}), owner)
-                cam.close()
+                del self._cams[name]
+                self._close_unshared(cam)
                 cam = None
             if cam is None:
-                cam = create_camera(kind, name, config)
+                cam = self._same_device(kind, dict(config or {})) or create_camera(kind, name, config)
                 self._cams[name] = cam
                 if owner is not None:
                     self._owners[name] = owner
             return cam
+
+    def _same_device(self, kind: str, config: dict[str, Any]) -> Camera | None:
+        return next((c for c in self._cams.values()
+                     if c.exclusive and c.kind == kind and c.config == config), None)
+
+    def _close_unshared(self, cam: Camera) -> None:
+        """没有别的相机名还在共用它时才真的关。"""
+        if not any(c is cam for c in self._cams.values()):
+            cam.close()
 
     def _note_clash(self, name: str, cam: Camera, kind: str, config: dict[str, Any],
                     owner: tuple[str, str] | None) -> None:
@@ -152,7 +167,8 @@ class CameraManager:
             diff.insert(0, "相机类型")
         log.warning("相机名 %r 被两个设置不同的节点共用（%s 和 %s，差在：%s）。它们会轮流把相机关掉重开，"
                     "每次取图都要多花一次开相机的时间，拿到的还总是相机刚打开的第一帧。"
-                    "是两台相机就各起各的相机名；是同一台相机就把两个节点的这几项设成一样",
+                    "是两台相机，或者同一台相机但两边设置本来就该不同，就各起各的相机名；"
+                    "否则把两个节点的这几项设成一样",
                     name, prev[1], owner[1], "、".join(diff) or "设置")
 
     def get(self, name: str) -> Camera | None:
@@ -166,7 +182,7 @@ class CameraManager:
             cam = self._cams.pop(name, None)
             self._owners.pop(name, None)
             if cam is not None:
-                cam.close()
+                self._close_unshared(cam)
 
     def close_all(self) -> None:
         with self._lock:

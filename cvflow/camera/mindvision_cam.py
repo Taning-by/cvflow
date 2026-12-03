@@ -207,6 +207,7 @@ class MindVisionCamera(Camera):
     """
 
     kind = "mindvision"
+    exclusive = True
 
     def __init__(self, name: str, config=None) -> None:
         super().__init__(name, config)
@@ -234,10 +235,15 @@ class MindVisionCamera(Camera):
         if not devs:
             raise CameraError("迈德威视：未发现任何相机（驱动装了吗？相机是否被其它软件占用？）")
         info = self._select(mvsdk, devs)
+        with self._own_device(_text(info, "GetSn", "acSn")):
+            self._open_device(mvsdk, info)
+
+    def _open_device(self, mvsdk, info) -> None:
         try:
             h = mvsdk.CameraInit(info, -1, -1)
         except Exception as e:
-            raise CameraError(f"迈德威视：打开相机失败（{e}）。相机可能正被厂商的演示软件占用") from e
+            raise CameraError(f"迈德威视：打开相机失败（{e}）。相机可能正被厂商的演示软件"
+                              f"或另一个 CVFlow 占用") from e
         self._sdk, self._h = mvsdk, h
         try:
             cap = mvsdk.CameraGetCapability(h)

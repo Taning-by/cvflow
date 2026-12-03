@@ -658,3 +658,171 @@ def test_opening_inside_a_grab_is_logged_with_its_duration(tmp_path, caplog):
         cam.grab(0.1)
     assert len([r for r in caplog.records if "先打开用了" in r.getMessage()]) == 1
     cam.close()
+
+
+# ==================================================== 几条流程用同一台实体相机（生产 + 自动标定）
+@pytest.fixture
+def exclusive_sdk(fake_sdk):
+    """像真 SDK 一样独占：同一台相机没关就再开一次，报 -45 禁止访问。"""
+    from cvflow.camera import base, camera_manager
+    camera_manager.close_all()
+    base._holders.clear()
+    sdk = fake_sdk()
+    sdk.held, sdk.opened, sdk.hw = {}, [], []          # 句柄→序列号 / 打开过的 / 待来的硬触发帧
+    sdk.mode = {}
+
+    def init(dev, a, b):
+        sn = dev.GetSn().decode()
+        if sn in sdk.held.values():
+            raise sdk.CameraException(-45, "禁止访问")
+        sdk.opened.append(sn)
+        sdk.held[len(sdk.opened)] = sn
+        return len(sdk.opened)
+
+    def uninit(h):
+        assert h in sdk.held
+        del sdk.held[h]
+
+    grab = sdk.CameraGetImageBuffer
+
+    def get(h, ms):
+        assert h in sdk.held, "相机已经关了还在取图"
+        if sdk.mode.get(h) == 2:
+            if not _wait(lambda: sdk.hw, ms / 1000):       # 等满超时，和真 SDK 一样
+                raise sdk.CameraException(sdk.CAMERA_STATUS_TIME_OUT, "timeout")
+            sdk.hw.pop()
+        return grab(h, ms)
+
+    sdk.CameraInit, sdk.CameraUnInit, sdk.CameraGetImageBuffer = init, uninit, get
+    sdk.CameraSetTriggerMode = lambda h, m: sdk.mode.__setitem__(h, m)
+    yield sdk
+    camera_manager.close_all()
+    base._holders.clear()
+
+
+def _cam_flow(name, cam, **values):
+    from cvflow.core.graph import Graph
+    from cvflow.core.runtime import FlowRunner
+    from cvflow.operators.source import CameraSource
+    g = Graph(name)
+    node = CameraSource("相机")                             # 参数是节点 id：各流程故意相同，复制的流程就是这样
+    for k, v in {"camera": cam, "kind": "mindvision", "source": "SN001", **values}.items():
+        node.set(k, v)
+    g.add_node(node)
+    return FlowRunner(g)
+
+
+def _wait(cond, timeout=5.0):
+    import time
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _ok(runner):
+    r = runner.trigger(wait=True, timeout=10)
+    assert r is not None and r.ok, r and [n.error for n in r.node_results.values()]
+
+
+def test_two_flows_same_settings_share_one_handle(exclusive_sdk):
+    """相机名不同、设置一样：共用一个句柄，切换流程不重开相机。"""
+    prod, calib = _cam_flow("三工位", "cam1"), _cam_flow("标定", "calib1")
+    try:
+        assert prod.start() == [] and calib.start() == []
+        for r in (prod, calib, prod):
+            _ok(r)
+        assert exclusive_sdk.opened == ["SN001"]
+        prod.stop()
+        _ok(calib)                                         # 一条流程停了，不能把另一条还用着的关掉
+        assert exclusive_sdk.opened == ["SN001"]
+    finally:
+        prod.stop()
+        calib.stop()
+    assert not exclusive_sdk.held                          # 都停了要真的放开，厂商软件才打得开
+
+
+def test_two_flows_different_settings_take_turns(exclusive_sdk):
+    """设置不同：启动时不抢、不报错，取图时接手；来源写法不同（序列号 / 索引）也认得出是同一台。"""
+    prod = _cam_flow("三工位", "cam1")
+    calib = _cam_flow("标定", "calib1", source="0", exposure_us=9000.0, trigger_mode="software")
+    try:
+        assert prod.start() == [] and calib.start() == []
+        assert exclusive_sdk.opened == ["SN001"]           # 标定流程启动时没有把生产的相机抢走
+        for r in (prod, calib, calib, prod):
+            _ok(r)
+        assert len(exclusive_sdk.opened) == 3              # 只在换人时重开
+    finally:
+        prod.stop()
+        calib.stop()
+    assert not exclusive_sdk.held
+
+
+def test_concurrent_flows_never_deadlock_or_use_a_closed_camera(exclusive_sdk):
+    import threading
+    a = _cam_flow("a", "cam1")
+    b = _cam_flow("b", "calib1", exposure_us=9000.0)
+    results = []
+
+    def spin(r):
+        for _ in range(30):
+            results.append(r.trigger(wait=True, timeout=10))
+    try:
+        a.start(), b.start()
+        ts = [threading.Thread(target=spin, args=(r,), daemon=True) for r in (a, b)]
+        [t.start() for t in ts]
+        [t.join(30) for t in ts]
+        assert len(results) == 60 and all(r is not None and r.ok for r in results)
+    finally:
+        a.stop()
+        b.stop()
+
+
+@pytest.mark.parametrize("calib_cfg", [{"trigger_mode": "software", "exposure_us": 9000.0},
+                                       {"trigger_mode": "hardware", "exposure_us": 9000.0},   # 也勾着来图自动运行
+                                       {"trigger_mode": "hardware"}])                         # 和生产完全一样
+def test_calibration_borrows_from_a_hardware_triggered_flow(exclusive_sdk, calib_cfg):
+    """生产流程在守硬触发：标定借用一帧再还，之后硬触发照常驱动生产，帧不会跑进标定流程。"""
+    sdk = exclusive_sdk
+    prod = _cam_flow("三工位", "cam1", trigger_mode="hardware")
+    calib = _cam_flow("标定", "calib1", **calib_cfg)
+    calib_node = next(iter(calib.graph.nodes.values()))
+    try:
+        assert prod.start() == []
+        assert _wait(lambda: next(iter(prod.graph.nodes.values()))._listen_cam is not None)
+        assert calib.start() == []
+        if calib_cfg["trigger_mode"] == "hardware":
+            assert _wait(lambda: calib_node._listen_denied)
+        sdk.hw.append(1)
+        assert _wait(lambda: prod.stats.count == 1)
+        assert calib.stats.count == 0
+        calib.trigger()
+        if calib_cfg["trigger_mode"] == "hardware":        # 标定等的也是外部信号
+            import time
+            time.sleep(0.3)
+            sdk.hw.append(1)
+        assert _wait(lambda: calib.stats.count == 1)
+        assert calib.last_result.ok, [n.error for n in calib.last_result.node_results.values()]
+        assert _wait(lambda: len(sdk.held) == 1)
+        sdk.hw.append(1)
+        assert _wait(lambda: prod.stats.count == 2)        # 还回来了，生产继续
+        assert calib.stats.count == 1
+    finally:
+        prod.stop()
+        calib.stop()
+    assert not sdk.held
+
+
+def test_connection_test_does_not_steal_a_running_camera(exclusive_sdk):
+    from cvflow.camera import test_camera as check
+    prod = _cam_flow("三工位", "cam1")
+    try:
+        prod.start()
+        ok, msg = check("mindvision", "SN001")
+        assert not ok and "cam1" in msg
+        _ok(prod)
+        assert exclusive_sdk.opened == ["SN001"]
+    finally:
+        prod.stop()

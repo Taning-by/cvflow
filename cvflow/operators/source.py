@@ -9,11 +9,13 @@ from __future__ import annotations
 import os
 import queue
 import threading
+import time
 from pathlib import Path
 
 import cv2
 
 from ..camera import camera_manager, CAMERA_KINDS
+from ..camera.base import ListenerConflict
 from ..core import paths
 from ..core.node import TRIGGER_PORT, Node, NodeError, Param, Port
 from ..core.registry import register
@@ -139,7 +141,8 @@ class CameraSource(Node):
     #: 走厂商 SDK 的那几种
     _VENDOR_SDK = "kind=hik|mindvision|genicam"
 
-    params = [Param("camera", "cam0", "string", label="相机名", description="多个节点用同一个名字就是同一台相机"),
+    params = [Param("camera", "cam0", "string", label="相机名", description="多个节点用同一个名字就是同一台相机。几条流程用同一台实体相机、但曝光或触发不同时，"
+                                "各起各的名字，取图时自动交接（换人要重开一次相机）"),
               Param("kind", "folder", "enum", choices=sorted(CAMERA_KINDS), label="相机类型",
                     description="folder=文件夹模拟 opencv=USB/视频流 hik=海康 MVS mindvision=迈德威视 genicam=GenTL 驱动"),
               Param("source", "", "string", label="来源",
@@ -185,6 +188,8 @@ class CameraSource(Node):
         self._listening = False
         self._waiter: queue.Queue | None = None  # 有一次运行正等着要帧时，守帧线程把帧交到这里
         self._waiter_lock = threading.Lock()
+        self._listen_cam = None                  # 守帧线程守着的那台相机
+        self._listen_denied = False              # 别的节点已经守着同一台相机，这里守不了
 
     def _config(self):
         src = self.get("source")
@@ -208,7 +213,7 @@ class CameraSource(Node):
         cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config(),
                                            owner=(self.id, self.name))
         if not cam.is_open:                      # 已经开着就别再开一次：厂商 SDK 是独占的，重复打开会报"被占用"
-            cam.open()
+            cam.open_if_free()                   # 别的流程正用着同一台：先不抢，取图时再接手
 
     # ---- 硬触发：来图自动运行（由 FlowRunner 的守帧线程调用）----
     def frame_driven(self) -> bool:
@@ -219,6 +224,14 @@ class CameraSource(Node):
     def set_frame_listening(self, on: bool) -> None:
         """守帧线程开始 / 结束时由 FlowRunner 通知。开着的时候，流程不再自己去相机取图。"""
         self._listening = bool(on)
+        self._listen_denied = False
+        if not on:
+            self._release_listen()
+
+    def _release_listen(self) -> None:
+        cam, self._listen_cam = self._listen_cam, None
+        if cam is not None and cam.listener is self:
+            cam.listener = None
 
     def wait_frame(self, timeout_s: float):
         """等相机来一帧，返回它；这段时间里没有触发信号就返回 None。
@@ -229,7 +242,23 @@ class CameraSource(Node):
         """
         cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config(),
                                            owner=(self.id, self.name))
-        img = cam.grab(timeout_s)
+        try:
+            if cam.listener is not None and cam.listener is not self:
+                raise ListenerConflict(f"相机 {cam.name!r} 已经由另一个节点守着等硬触发，不能同时守。"
+                                       f"请把其中一个节点的“来图自动运行”关掉，改由通信触发")
+            if self._listen_cam is not cam:
+                self._release_listen()
+                self._listen_cam = cam
+            cam.listener = self
+            if cam.wanted:                       # 别的流程（比如标定）等着用这台相机：让它先取
+                time.sleep(min(0.02, timeout_s))
+                return None
+            img = cam.grab(timeout_s)
+        except ListenerConflict:
+            self._listen_denied = True
+            self._release_listen()
+            raise
+        self._listen_denied = False
         if img is None:
             return None
         with self._waiter_lock:
@@ -266,14 +295,15 @@ class CameraSource(Node):
         cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config(),
                                            owner=(self.id, self.name))
         mode = str(self.get("trigger_mode"))
-        if self._listening:
+        if self._listening and not self._listen_denied:
             img = self._await_listener(float(self.get("timeout_s")))
         else:
-            if mode == "software":
-                if not cam.is_open:
-                    cam.open()
-                cam.software_trigger()
-            img = cam.grab(float(self.get("timeout_s")))
+            with cam.session():
+                if mode == "software":
+                    if not cam.is_open:
+                        cam.open()
+                    cam.software_trigger()
+                img = cam.grab(float(self.get("timeout_s")))
         if img is not None:
             return img
         if mode == "keep":
