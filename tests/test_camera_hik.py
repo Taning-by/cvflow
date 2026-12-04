@@ -94,3 +94,129 @@ def test_sdk_module_is_cached_after_a_successful_load(tmp_path, clean_sdk_state)
     assert mv.MV_GIGE_DEVICE == 1
     assert hik_cam.load_sdk() is mv
     assert hik_cam.sdk_available() is True
+
+
+# ---- 枚举特性：触发选择、被拒时的提示（用假的 MVS 句柄，没有真相机）----
+
+class _EnumValue:
+    def __init__(self):
+        self.nCurValue = 0
+        self.nSupportedNum = 0
+        self.nSupportValue = [0] * 64
+
+
+class _EnumEntry:
+    def __init__(self):
+        self.nValue = 0
+        self.chSymbolic = b""
+
+
+class _FakeMv:
+    MVCC_ENUMVALUE = _EnumValue
+    MVCC_ENUMENTRY = _EnumEntry
+
+
+class _FakeHandle:
+    """只认枚举的 MVS 句柄：enums = {特性名: [当前值, [可选值...]]}，按下标当数值。"""
+
+    def __init__(self, enums):
+        self.enums = enums
+        self.calls: list[tuple[str, str]] = []
+        self.closed = False
+
+    def MV_CC_SetEnumValueByString(self, name, value):
+        self.calls.append((name, value))
+        if name not in self.enums or value not in self.enums[name][1]:
+            return 0x80000004
+        self.enums[name][0] = value
+        return 0
+
+    def MV_CC_GetEnumValue(self, name, ev):
+        if name not in self.enums:
+            return 0x80000001
+        cur, opts = self.enums[name]
+        ev.nCurValue = opts.index(cur)
+        ev.nSupportedNum = len(opts)
+        ev.nSupportValue[:len(opts)] = range(len(opts))
+        return 0
+
+    def MV_CC_GetEnumEntrySymbolic(self, name, e):
+        e.chSymbolic = self.enums[name][1][e.nValue].encode()
+        return 0
+
+    def MV_CC_StopGrabbing(self):
+        return 0
+
+    def MV_CC_CloseDevice(self):
+        self.closed = True
+        return 0
+
+    def MV_CC_DestroyHandle(self):
+        return 0
+
+
+def _cam_with(enums):
+    cam = hik_cam.HikCamera("cam1", {})
+    cam._cam, cam._mv = _FakeHandle(enums), _FakeMv
+    return cam
+
+
+def test_trigger_selector_moved_to_frame_trigger_before_mode_and_source():
+    """相机停在别的触发组时，先切到帧触发再设 TriggerMode / TriggerSource。"""
+    cam = _cam_with({"TriggerSelector": ["LineStart", ["FrameBurstStart", "LineStart"]],
+                     "TriggerMode": ["Off", ["Off", "On"]],
+                     "TriggerSource": ["Software", ["Line0", "Line2", "Software"]]})
+    cam.apply_settings({"trigger_mode": "hardware", "trigger_source": "Line0"})
+    assert cam._cam.calls == [("TriggerSelector", "FrameBurstStart"), ("TriggerMode", "On"),
+                              ("TriggerSource", "Line0")]
+
+
+def test_camera_without_trigger_selector_is_left_alone():
+    cam = _cam_with({"TriggerMode": ["Off", ["Off", "On"]],
+                     "TriggerSource": ["Software", ["Line0", "Software"]]})
+    cam.apply_settings({"trigger_mode": "software"})
+    assert cam._cam.calls == [("TriggerMode", "On"), ("TriggerSource", "Software")]
+
+
+def test_rejected_trigger_source_lists_what_the_camera_accepts():
+    """MVS 只回 0x80000004，报错里要列出这台相机认的触发源。"""
+    cam = _cam_with({"TriggerSelector": ["FrameBurstStart", ["FrameBurstStart"]],
+                     "TriggerMode": ["Off", ["Off", "On"]],
+                     "TriggerSource": ["Software", ["Line1", "Line2", "Software"]]})
+    with pytest.raises(CameraError) as e:
+        cam.apply_settings({"trigger_mode": "hardware", "trigger_source": "Line0"})
+    msg = str(e.value)
+    assert "0x80000004" in msg and "Line1、Line2、Software" in msg and "FrameBurstStart" in msg
+    assert "触发信号线" in msg
+
+
+def test_trigger_source_case_is_corrected_to_the_camera_spelling():
+    cam = _cam_with({"TriggerMode": ["Off", ["Off", "On"]],
+                     "TriggerSource": ["Software", ["Line0", "Software"]]})
+    cam.apply_settings({"trigger_mode": "hardware", "trigger_source": "line0 "})
+    assert cam._cam.enums["TriggerSource"][0] == "Line0"
+
+
+def test_settings_rejected_on_open_closes_the_handle():
+    """设置被拒时要把独占打开的句柄关掉，否则下一次打开报被占用。"""
+    handle = _FakeHandle({"AcquisitionMode": ["Continuous", ["Continuous"]],
+                          "TriggerMode": ["Off", ["Off", "On"]],
+                          "TriggerSource": ["Software", ["Line1", "Software"]]})
+
+    class Mv(_FakeMv):
+        MV_GIGE_DEVICE, MV_ACCESS_Exclusive = 1, 1
+
+        @staticmethod
+        def MvCamera():
+            return handle
+
+    handle.MV_CC_CreateHandle = lambda info: 0
+    handle.MV_CC_OpenDevice = lambda mode, key: 0
+    cam = hik_cam.HikCamera("cam1", {"trigger_mode": "hardware", "trigger_source": "Line0"})
+
+    class Info:
+        nTLayerType = 2
+
+    with pytest.raises(CameraError):
+        cam._open_device(Mv, Info())
+    assert handle.closed and cam._cam is None and not cam.is_open

@@ -336,8 +336,14 @@ class HikCamera(Camera):
             size = cam.MV_CC_GetOptimalPacketSize()
             if size > 0:
                 cam.MV_CC_SetIntValue("GevSCPSPacketSize", size)
-        self.set_feature("AcquisitionMode", "Continuous")
-        self.apply_settings(self.config)
+        try:
+            self.set_feature("AcquisitionMode", "Continuous")
+            self.apply_settings(self.config)
+        except Exception:
+            # 设置被相机拒绝时句柄已经独占打开了，不关掉的话下次打开会报被占用
+            self.close()
+            raise
+        self._log_trigger_state()
         ret = cam.MV_CC_StartGrabbing()
         if ret != 0:
             self.close()
@@ -387,8 +393,83 @@ class HikCamera(Camera):
             ret = cam.MV_CC_SetFloatValue(name, value)
         else:
             ret = cam.MV_CC_SetEnumValueByString(name, str(value))
+            if ret != 0:
+                self._set_enum_or_explain(name, str(value), ret)
+                return
         if ret != 0:
             raise CameraError(f"MVS：设置 {name}={value!r} 失败 0x{ret & 0xFFFFFFFF:08X}")
+
+    def _set_enum_or_explain(self, name: str, value: str, ret: int) -> None:
+        """枚举值被拒：大小写 / 空格不对就按相机的写法再设一次，否则报错时列出相机认的选项。
+
+        MVS 对「这一项没有这个选项」只回一个 0x80000004（参数错误），不说可选什么；
+        触发信号线这种各型号不一样的，光看错误码没法改。
+        """
+        got = self._enum_entries(name)
+        if got is not None:
+            cur, opts = got
+            for o in opts:
+                if o != value and o.lower() == value.strip().lower():
+                    if self._cam.MV_CC_SetEnumValueByString(name, o) == 0:
+                        return
+            hint = f"。这台相机的 {name} 现在是 {cur}，可选：{'、'.join(opts) or '（空）'}"
+            if name == "TriggerSource":
+                sel = self._enum_entries("TriggerSelector")
+                if sel is not None:
+                    hint += f"（TriggerSelector={sel[0]}）"
+                hint += "。在相机节点高级参数「触发信号线」里填其中接了触发信号的那根输入线"
+        else:
+            hint = f"（读不出 {name} 的可选项，这台相机可能没有这个特性）"
+        raise CameraError(f"MVS：设置 {name}={value!r} 失败 0x{ret & 0xFFFFFFFF:08X}{hint}")
+
+    def _enum_entries(self, name: str) -> tuple[str, list[str]] | None:
+        """(当前值, 可选值)，都按名字；读不出返回 None。老版本 SDK 没有转名字的接口时给数字。"""
+        cam, mv = self._cam, self._mv
+        if cam is None or not hasattr(mv, "MVCC_ENUMVALUE"):
+            return None
+        ev = mv.MVCC_ENUMVALUE()
+        try:
+            if cam.MV_CC_GetEnumValue(name, ev) != 0:
+                return None
+            n = min(int(ev.nSupportedNum), len(ev.nSupportValue))
+            vals = [int(ev.nSupportValue[i]) for i in range(n)]
+            return self._enum_symbol(name, int(ev.nCurValue)), [self._enum_symbol(name, v) for v in vals]
+        except Exception as e:                    # 诊断用的，读不出不能盖掉原来的错误
+            log.debug("MVS：读 %s 的可选项失败：%s", name, e)
+            return None
+
+    def _enum_symbol(self, name: str, value: int) -> str:
+        cam, mv = self._cam, self._mv
+        if hasattr(cam, "MV_CC_GetEnumEntrySymbolic") and hasattr(mv, "MVCC_ENUMENTRY"):
+            e = mv.MVCC_ENUMENTRY()
+            e.nValue = value
+            if cam.MV_CC_GetEnumEntrySymbolic(name, e) == 0:
+                s = _cstr(e.chSymbolic)
+                if s:
+                    return s
+        return str(value)
+
+    def _select_frame_trigger(self) -> None:
+        got = self._enum_entries("TriggerSelector")
+        if got is None:
+            return
+        cur, opts = got
+        for want in ("FrameBurstStart", "FrameStart"):
+            if want in opts:
+                if cur != want:
+                    log.info("MVS：相机 %r 的 TriggerSelector 是 %s，改成 %s 再设触发", self.name, cur, want)
+                    self.set_feature("TriggerSelector", want)
+                return
+
+    def _log_trigger_state(self) -> None:
+        """打开后把触发相关的三项读回来写进日志，现场对照接线用。"""
+        parts = []
+        for key in ("TriggerSelector", "TriggerMode", "TriggerSource"):
+            got = self._enum_entries(key)
+            if got is not None:
+                parts.append(f"{key}={got[0]}")
+        if parts:
+            log.info("MVS：相机 %r 已打开，%s", self.name, "，".join(parts))
 
     def get_feature(self, name: str):
         cam, mv = self._cam, self._mv

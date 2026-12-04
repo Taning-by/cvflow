@@ -220,6 +220,9 @@ class Camera(ABC):
             self.set_feature("GainAuto", "Off")
             self.set_feature("Gain", float(gain))
         mode = cfg.get("trigger_mode", "keep")
+        if mode in ("off", "software", "hardware"):
+            # 触发模式 / 触发源是按 TriggerSelector 分组的，先选到「一帧」这一组再设
+            self._select_frame_trigger()
         if mode == "off":
             self.set_feature("TriggerMode", "Off")
         elif mode == "software":
@@ -228,6 +231,14 @@ class Camera(ABC):
         elif mode == "hardware":
             self.set_feature("TriggerMode", "On")
             self.set_feature("TriggerSource", str(cfg.get("trigger_source") or "Line0"))
+
+    def _select_frame_trigger(self) -> None:  # noqa: B027
+        """把 TriggerSelector 选到帧触发（FrameBurstStart / FrameStart）。
+
+        GenICam 相机的 TriggerMode、TriggerSource 各自属于 TriggerSelector 当前选中的那一组；
+        相机上次停在别的组（行触发、采集开始……）时，设的就不是出图的那个触发，那一组里也
+        可能根本没有 Line0。能读出可选项的后端各自实现，读不出就保持原样。
+        """
 
     def software_trigger(self) -> None:  # noqa: B027
         """软触发一帧（触发模式为 software 时由相机节点在取图前调用）。"""
