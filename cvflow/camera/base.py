@@ -35,6 +35,10 @@ class ListenerConflict(CameraError):
 _holders: dict[tuple[str, str], "Camera"] = {}
 _device_locks: dict[tuple[str, str], threading.RLock] = {}
 _table_lock = threading.Lock()
+#: 相机类型 → 打开相机用的锁。几台相机同时取图时（Engine._start_captures），没开着的会在各自的
+#: 线程里同时去打开；厂商 SDK 的枚举 / 初始化不一定经得起几个线程同时调，所以同一类型的相机
+#: 一台一台地开。只在打开时排队，开好以后取图互不影响
+_open_locks: dict[str, threading.Lock] = {}
 
 
 class Camera(ABC):
@@ -148,13 +152,23 @@ class Camera(ABC):
     def _grab_raw(self, timeout_s: float) -> np.ndarray | None:
         """Return one frame (HxW or HxWx3 uint8, BGR) or None on timeout."""
 
+    def ensure_open(self) -> None:
+        """没开着就打开（同一类型的相机一台一台地开，见 ``_open_locks``）。"""
+        if self.is_open:
+            return
+        with _table_lock:
+            lock = _open_locks.setdefault(self.kind, threading.Lock())
+        with lock:
+            if not self.is_open:
+                self.open()
+
     def grab(self, timeout_s: float = 2.0) -> Image | None:
         with self._lock:
             if not self.is_open:
                 # 开相机的时间算在这一次取图里（厂商 SDK 要一秒左右）。正常只有头一帧会碰上；
                 # 每一帧都碰上就是相机在被反复关开，要让人看得见
                 t0 = time.perf_counter()
-                self.open()
+                self.ensure_open()
                 log.info("相机 %s：这次取图时相机还没打开，先打开用了 %.0f 毫秒", self.name,
                          (time.perf_counter() - t0) * 1000)
             data = self._grab_raw(timeout_s)

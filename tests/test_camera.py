@@ -394,3 +394,182 @@ def test_hardware_trigger_drops_frames_when_the_flow_cannot_keep_up(reg, pulsed_
         assert _until(lambda: runner.stats.count == n + 1)
     finally:
         runner.stop()
+
+
+# ---------------------------------------------------------------- 一条流程里几台相机同时取图
+class _SlowCamera(Camera):
+    """取一帧要 ``DELAY`` 秒的假相机；记下每次软触发 / 取图在哪个线程、什么时候。来源写 fail 的取图报错。"""
+
+    kind = "hik"
+    DELAY = 0.3
+    log: list = []
+
+    def open(self):
+        self.is_open = True
+
+    def close(self):
+        self.is_open = False
+
+    def software_trigger(self):
+        _SlowCamera.log.append(("trigger", self.name, time.perf_counter(), threading.current_thread().name))
+
+    def _grab_raw(self, timeout_s):
+        t0 = time.perf_counter()
+        time.sleep(self.DELAY)
+        _SlowCamera.log.append(("grab", self.name, t0, threading.current_thread().name))
+        if self.config.get("source") == "fail":
+            raise CameraError(f"相机 {self.name} 掉线了")
+        return np.zeros((4, 4), np.uint8)
+
+
+@pytest.fixture
+def slow_camera(monkeypatch):
+    from cvflow.camera import manager
+    monkeypatch.setitem(manager.CAMERA_KINDS, "hik", _SlowCamera)
+    _SlowCamera.log = []
+    yield _SlowCamera.log
+    manager.camera_manager.close_all()
+
+
+def _cam(reg, g, name, camera=None, **values):
+    return g.add_node(reg.create("source.camera", name=name, values={
+        "camera": camera or name, "kind": "hik", "source": camera or name, "timeout_s": 2.0, **values}))
+
+
+def _grab_threads(log):
+    return {name: thread for what, name, _t, thread in log if what == "grab"}
+
+
+def test_cameras_in_one_flow_grab_at_the_same_time(reg, slow_camera):
+    """整条流程跑一次：三台相机同时取图，取图时间是最慢的那一台而不是三台相加。"""
+    from cvflow.core import Graph
+    from cvflow.core.engine import Engine
+    g = Graph("three")
+    nodes = [_cam(reg, g, f"cam{i}", trigger_mode="software") for i in range(3)]
+    eng = Engine(g)
+    eng.setup_nodes()
+    t0 = time.perf_counter()
+    r = eng.run()
+    took = time.perf_counter() - t0
+    assert r.ok, r.error
+    assert all(r.node_results[n.id].outputs["image"] is not None for n in nodes)
+    assert took < 2 * _SlowCamera.DELAY, f"三台相机用了 {took:.2f} 秒，没有同时取"
+    triggers = [t for what, _n, t, _th in slow_camera if what == "trigger"]
+    assert len(triggers) == 3 and max(triggers) - min(triggers) < _SlowCamera.DELAY / 2   # 软触发几乎同时发出
+    eng.teardown_nodes()
+
+
+def test_cameras_behind_trigger_nodes_also_grab_together_on_a_whole_flow_run(reg, slow_camera):
+    from cvflow.core import Graph
+    from cvflow.core.engine import Engine
+    g = Graph("t")
+    for i in range(2):
+        c = _cam(reg, g, f"cam{i}")
+        t = g.add_node(reg.create("source.trigger", name=f"T{i}"))
+        g.add_link(t.id, "trigger", c.id, "trigger")
+    eng = Engine(g)
+    eng.setup_nodes()
+    t0 = time.perf_counter()
+    assert eng.run().ok
+    assert time.perf_counter() - t0 < 2 * _SlowCamera.DELAY
+    eng.teardown_nodes()
+
+
+def test_nodes_on_the_same_camera_still_take_turns_in_order(reg, slow_camera):
+    """同一台相机的几个节点按原来的顺序取：先到的节点拿第一帧。"""
+    from cvflow.core import Graph
+    from cvflow.core.engine import Engine
+    g = Graph("same")
+    a = _cam(reg, g, "A", camera="shared")
+    b = _cam(reg, g, "B", camera="shared")
+    _cam(reg, g, "C")
+    eng = Engine(g)
+    eng.setup_nodes()
+    order = [nid for nid in g.topological_order() if nid in (a.id, b.id)]
+    for _ in range(3):
+        r = eng.run()
+        assert r.ok
+        ids = [r.node_results[nid].outputs["frame_id"] for nid in order]
+        assert ids[1] == ids[0] + 1
+    eng.teardown_nodes()
+
+
+def test_a_camera_that_waits_for_another_node_grabs_in_its_own_place(reg, slow_camera):
+    """触发输入接了别的节点（不是「触发」节点）的相机，要等上游跑完再自己取，不提前。"""
+    from cvflow.core import Graph
+    from cvflow.core.engine import Engine
+    g = Graph("dep")
+    _cam(reg, g, "A")
+    _cam(reg, g, "B")
+    c = _cam(reg, g, "C")
+    k = g.add_node(reg.create("source.constant", name="先做的事"))
+    g.add_link(k.id, "value", c.id, "trigger")
+    eng = Engine(g)
+    eng.setup_nodes()
+    assert eng.run().ok
+    threads = _grab_threads(slow_camera)
+    assert threads["C"] == threading.current_thread().name
+    assert threads["A"].startswith("capture-") and threads["B"].startswith("capture-")
+    eng.teardown_nodes()
+
+
+def test_parallel_grab_can_be_switched_off_per_camera(reg, slow_camera):
+    from cvflow.core import Graph
+    from cvflow.core.engine import Engine
+    g = Graph("off")
+    for i in range(3):
+        _cam(reg, g, f"cam{i}", parallel_grab=False)
+    eng = Engine(g)
+    eng.setup_nodes()
+    assert eng.run().ok
+    assert set(_grab_threads(slow_camera).values()) == {threading.current_thread().name}
+    eng.teardown_nodes()
+
+
+def test_a_camera_error_is_reported_on_its_own_node_as_before(reg, slow_camera):
+    from cvflow.core import Graph, NodeStatus
+    from cvflow.core.engine import Engine
+    g = Graph("err")
+    ok = _cam(reg, g, "好的")
+    bad = g.add_node(reg.create("source.camera", name="坏的", values={
+        "camera": "bad", "kind": "hik", "source": "fail"}))
+    eng = Engine(g)
+    eng.setup_nodes()
+    r = eng.run()
+    assert not r.ok
+    assert r.node_results[ok.id].status == NodeStatus.OK
+    assert r.node_results[bad.id].status == NodeStatus.ERROR
+    assert "掉线了" in r.node_results[bad.id].error
+    eng.teardown_nodes()
+
+
+def test_a_disabled_camera_is_not_grabbed(reg, slow_camera):
+    from cvflow.core import Graph
+    from cvflow.core.engine import Engine
+    g = Graph("dis")
+    _cam(reg, g, "A")
+    _cam(reg, g, "B")
+    _cam(reg, g, "C").set_enabled(False)
+    eng = Engine(g)
+    eng.setup_nodes()
+    assert eng.run().ok
+    assert set(_grab_threads(slow_camera)) == {"A", "B"}
+    eng.teardown_nodes()
+
+
+def test_a_frame_sent_with_the_trigger_is_not_grabbed_again(reg, slow_camera):
+    """硬触发送来的那一帧直接用，只有别的相机去取。"""
+    from cvflow.core import Graph, Trigger, TriggerSource
+    from cvflow.core.engine import Engine
+    from cvflow.core.types import Image
+    g = Graph("hwmix")
+    a = _cam(reg, g, "A")
+    _cam(reg, g, "B")
+    _cam(reg, g, "C")
+    eng = Engine(g)
+    eng.setup_nodes()
+    frame = Image(data=np.ones((4, 4), np.uint8), frame_id=99)
+    r = eng.run(Trigger(TriggerSource.CAMERA, frames={a.id: frame}))
+    assert r.ok and r.node_results[a.id].outputs["frame_id"] == 99
+    assert set(_grab_threads(slow_camera)) == {"B", "C"}
+    eng.teardown_nodes()

@@ -174,6 +174,11 @@ class CameraSource(Node):
                     description="-1 表示沿用相机当前增益"),
               Param("timeout_s", 2.0, "float", min=0.01, max=60, label="取图超时（秒）"),
               Param("grayscale", False, "bool", label="转灰度"),
+              Param("parallel_grab", True, "bool", label="和其它相机同时取图", advanced=True,
+                    description="流程里有几台相机时，运行一开始就同时去取图，不再一台取完才轮到下一台，"
+                                "取图时间从几台相加变成最慢的那一台，软触发的几台也是同时拍。"
+                                "这一台必须等流程里别的事情做完再拍（比如先等上一个节点打光）时关掉，"
+                                "或者把那个节点接到本节点的 trigger 输入上"),
               Param("cti", "", "file", label="GenTL 驱动 (.cti)", advanced=True, visible_if="kind=genicam"),
               Param("sdk_path", "", "dir", label="厂商 SDK 目录", advanced=True, visible_if=_VENDOR_SDK,
                     description="厂商 SDK 装在非默认位置时才填。迈德威视填 mvsdk.py 所在目录；"
@@ -290,6 +295,21 @@ class CameraSource(Node):
     def teardown(self):
         camera_manager.close(self.get("camera"))
 
+    # ---- 和流程里别的相机同时取图（由引擎在运行开始时调用，见 Engine._start_captures）----
+    def capture_ahead(self, ctx) -> bool:
+        """这一次运行能不能在一开始就和别的相机一起去取图。帧已经随硬触发送来了就不用取。"""
+        if not self.get("parallel_grab"):
+            return False
+        frames = getattr(getattr(ctx, "trigger", None), "frames", None) or {}
+        return self.id not in frames
+
+    def capture_keys(self) -> list:
+        """指着同一台相机的节点得按原来的顺序一个一个取：同一个相机名，或者同一个类型和来源。"""
+        return [("camera", self.get("camera")), ("device", self.get("kind"), str(self._config()["source"]))]
+
+    def capture(self, ctx):
+        return self._grab(ctx)
+
     def _grab(self, ctx):
         """流程主动去要一帧（手动运行、定时、通信触发）。"""
         cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config(),
@@ -300,8 +320,7 @@ class CameraSource(Node):
         else:
             with cam.session():
                 if mode == "software":
-                    if not cam.is_open:
-                        cam.open()
+                    cam.ensure_open()
                     cam.software_trigger()
                 img = cam.grab(float(self.get("timeout_s")))
         if img is not None:
@@ -325,7 +344,8 @@ class CameraSource(Node):
         # 硬触发来图驱动的这一次运行：帧已经由守帧线程取到、随触发一起送来了，不要再去抓
         img = (getattr(getattr(ctx, "trigger", None), "frames", None) or {}).get(self.id)
         if img is None:
-            img = self._grab(ctx)
+            cap = (getattr(ctx, "captures", None) or {}).get(self.id)
+            img = cap.result() if cap is not None else self._grab(ctx)   # 运行开始时已经和别的相机一起取了
         return {"image": img, "frame_id": img.frame_id}
 
 

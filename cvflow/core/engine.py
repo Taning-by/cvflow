@@ -122,6 +122,26 @@ class RunResult:
         }
 
 
+class Capture:
+    """一个节点在运行开始时提前取的数据（相机的一帧），或者取的时候出的错。"""
+
+    def __init__(self) -> None:
+        self._done = threading.Event()
+        self._value: Any = None
+        self._error: BaseException | None = None
+
+    def set(self, value: Any = None, error: BaseException | None = None) -> None:
+        self._value, self._error = value, error
+        self._done.set()
+
+    def result(self) -> Any:
+        """等它取完，返回取到的数据；取的时候出了错就在这里原样抛出，和节点自己去取时一样。"""
+        self._done.wait()
+        if self._error is not None:
+            raise self._error
+        return self._value
+
+
 class RunContext:
     """Per-run scratch space handed to every node's ``process``."""
 
@@ -132,6 +152,8 @@ class RunContext:
         self.variables = variables
         self.trigger = trigger
         self.bus = bus
+        #: 节点 id → 运行开始时就同时去取的数据（见 ``Engine._start_captures``）
+        self.captures: dict[str, Capture] = {}
         self.results: dict[str, NodeResult] = {}
         self.outputs: dict[str, Any] = {}
         self.judgement: bool | None = None
@@ -285,6 +307,103 @@ class Engine:
         if only is not None:
             order = [nid for nid in order if nid in only]
 
+        capture_threads = self._start_captures(order, ctx, only)
+        try:
+            self._run_nodes(order, ctx, result, only)
+        finally:
+            # 运行中途取消了，提前去取的那几台也要等它们取完，免得和下一次运行抢相机
+            for t in capture_threads:
+                t.join()
+
+        result.node_results = ctx.results
+        result.outputs = ctx.outputs
+        result.judgement = ctx.judgement
+        if ctx.judge_reasons and not result.error:
+            result.error = "; ".join(ctx.judge_reasons)
+        result.variables = self.variables.snapshot()
+        result.duration_ms = (time.perf_counter() - t_run) * 1000
+        self._finish(result)
+        return result
+
+    # ---- 多台相机同时取图 ----
+    def _start_captures(self, order: list[str], ctx: RunContext,
+                        only: set[str] | None) -> list[threading.Thread]:
+        """这一次要跑的相机节点，在运行一开始就各开一个线程同时去取图。
+
+        节点按拓扑顺序一个一个跑，以前一条流程里有几台相机，就是一台取完才轮到下一台，
+        取图时间是几台加起来的，软触发的几台拍下来的时刻也不一样。现在先让它们同时去取，
+        跑到相机节点时直接拿取好的那一帧，后面的节点照旧按顺序跑。
+
+        只有不依赖流程里任何结果的相机才提前取：触发输入不接，或者接的是「触发」节点。
+        接了别的节点（比如条件判断）的，要等上游跑完才知道该不该取，仍在原来的位置自己取。
+        同一台相机（同一个相机名，或者同一个类型和来源）的几个节点放在一个线程里按原来的顺序取，
+        谁先拿到哪一帧和以前一样。能同时取的不到两组时什么都不做，单相机流程完全照旧。
+        """
+        ahead = [nid for nid in order if self._can_capture_ahead(self.graph.nodes[nid], ctx, only)]
+        if len(ahead) < 2:
+            return []
+        groups = self._capture_groups(ahead)
+        if len(groups) < 2:
+            return []
+        threads = []
+        for group in groups:
+            caps = [(self.graph.nodes[nid], Capture()) for nid in group]
+            for node, cap in caps:
+                ctx.captures[node.id] = cap
+            t = threading.Thread(target=self._capture_group, args=(caps, ctx), daemon=True,
+                                 name=f"capture-{self.graph.name}-{caps[0][0].name}")
+            threads.append(t)
+        for t in threads:
+            t.start()
+        return threads
+
+    def _can_capture_ahead(self, node: Node, ctx: RunContext, only: set[str] | None) -> bool:
+        wants = getattr(node, "capture_ahead", None)
+        if not node.enabled or not callable(wants) or not wants(ctx):
+            return False
+        for link in self.graph.input_links(node.id).values():
+            if only is not None and link.src_node not in only:
+                continue                     # 支路运行：没跑的那一路当作没接
+            up = self.graph.nodes.get(link.src_node)
+            if up is None or not up.enabled or not up.is_trigger_entry or self.graph.input_links(up.id):
+                return False
+        return True
+
+    def _capture_groups(self, ahead: list[str]) -> list[list[str]]:
+        """按 ``capture_keys`` 把指着同一台相机的节点归成一组，组内保持拓扑顺序。"""
+        group_of: dict[Any, int] = {}
+        groups: list[list[str]] = []
+        for nid in ahead:
+            keys = list(self.graph.nodes[nid].capture_keys())
+            hit = sorted({group_of[k] for k in keys if k in group_of})
+            if not hit:
+                gi = len(groups)
+                groups.append([])
+            else:
+                gi = hit[0]
+                for other in hit[1:]:        # 这个节点把两组连到了一起：并成一组
+                    groups[gi] += groups[other]
+                    for k, v in list(group_of.items()):
+                        if v == other:
+                            group_of[k] = gi
+                    groups[other] = []
+            groups[gi].append(nid)
+            for k in keys:
+                group_of[k] = gi
+        pos = {nid: i for i, nid in enumerate(ahead)}
+        return [sorted(g, key=pos.__getitem__) for g in groups if g]
+
+    @staticmethod
+    def _capture_group(caps: list[tuple[Node, Capture]], ctx: RunContext) -> None:
+        for node, cap in caps:
+            try:
+                cap.set(node.capture(ctx))
+            except Exception as e:           # 留给节点自己的 process 抛出，报错和以前一样
+                cap.set(error=e)
+
+    def _run_nodes(self, order: list[str], ctx: RunContext, result: RunResult,
+                   only: set[str] | None) -> None:
+        rid = ctx.run_id
         for nid in order:
             node = self.graph.nodes[nid]
             nres = NodeResult(node_id=nid, node_name=node.name, status=NodeStatus.SKIPPED)
@@ -310,16 +429,6 @@ class Engine:
             if ctx.cancelled:
                 result.error = "已取消"
                 break
-
-        result.node_results = ctx.results
-        result.outputs = ctx.outputs
-        result.judgement = ctx.judgement
-        if ctx.judge_reasons and not result.error:
-            result.error = "; ".join(ctx.judge_reasons)
-        result.variables = self.variables.snapshot()
-        result.duration_ms = (time.perf_counter() - t_run) * 1000
-        self._finish(result)
-        return result
 
     def _exec_node(self, node: Node, ctx: RunContext, inputs: dict[str, Any], nres: NodeResult) -> None:
         """执行一个节点的 ``process``，把状态、输出、耗时、叠加层填进 ``nres``（异常不外抛）。"""
