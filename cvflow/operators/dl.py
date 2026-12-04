@@ -306,6 +306,8 @@ class _SharedSession:
         self.providers = providers or []       # 建会话时生效的推理后端，第一个是主用的
         self.fell_back = False                 # 第一次推理后 onnxruntime 是否把会话降级成了 CPU
         self.refs = 0
+        self.warmed = False                    # 已经空跑过一次（见 _OnnxBase._warm_up）
+        self.warm_lock = threading.Lock()
 
 
 _SESSIONS: dict[tuple, _SharedSession] = {}
@@ -322,8 +324,8 @@ def _get_or_create_session(key: tuple, factory) -> _SharedSession:
         return holder
 
 
-def _acquire_preloaded(key: tuple, factory) -> None:
-    """为"提前加载"占一个引用。
+def _acquire_preloaded(key: tuple, factory) -> _SharedSession:
+    """为"提前加载"占一个引用，返回加载好的那一份。
 
     权重是跨节点共享的，预加载也必须计数：否则两个节点都预加载了同一个模型，
     其中一个被禁用就会把另一个还在用的那份权重也删掉。
@@ -334,6 +336,7 @@ def _acquire_preloaded(key: tuple, factory) -> None:
             holder = factory()
             _SESSIONS[key] = holder
         holder.refs += 1
+        return holder
 
 
 def _release_preloaded(key: tuple) -> None:
@@ -755,6 +758,7 @@ class _OnnxBase(Node):
             skey = skey[:-1] + ("",)
             holder = _get_or_create_session(skey, lambda: self._create_session(path))
         self.adopt_model_spec(holder.spec)      # 模型把输入形状写死时，按它修正预处理参数
+        self._warm_up(holder)
         key = skey + self._preprocess_key()
         if self._runner_key == key and self._runner is not None:
             return self._runner
@@ -906,15 +910,41 @@ class _OnnxBase(Node):
         if skey == self._preloaded_key:
             return                                    # 这套配置已经加载过了
         t0 = time.perf_counter()
-        _acquire_preloaded(skey, lambda: self._create_session(path))
+        holder = _acquire_preloaded(skey, lambda: self._create_session(path))
         stale, self._preloaded_key = self._preloaded_key, skey
         if stale is not None and stale != skey:
             _release_preloaded(stale)                 # 换了模型/后端/显卡：上一份没人用就放掉
         if not self.enabled:                          # 加载过程中被禁用了：别把它留在显存里
             self.unload()
             return
+        self._warm_up(holder)
         log.info("%s：模型 %s 已就绪（加载耗时 %.0f ms）",
                  self.name, os.path.basename(path), (time.perf_counter() - t0) * 1000)
+
+    def _warm_up(self, holder: _SharedSession) -> None:
+        """拿一张全黑的图按本节点的预处理空跑一次推理，结果不要。
+
+        显卡上每个模型的第一次推理要多花一两秒（cuDNN 挑卷积算法、加载 CUDA 内核），之后每次
+        只要十几毫秒。不在这里先跑掉，这一两秒就落在第一次运行上，几个模型一个接一个地等。
+        每份会话只空跑一次；空跑失败（多半是节点的宽高和模型对不上）不报错，真正运行时会报。
+        """
+        if holder.warmed:
+            return
+        with holder.warm_lock:
+            if holder.warmed:
+                return
+            t0 = time.perf_counter()
+            try:
+                w, h = int(self.get("width")), int(self.get("height"))
+                blob, _meta = self._preprocess(Image(data=np.zeros((h, w, 3), np.uint8)))
+                holder.session.run(None, {holder.spec["name"]: blob})
+                _check_silent_cpu_fallback(holder)
+            except Exception as e:                     # noqa: BLE001
+                log.debug("%s：空跑一次推理没成功（%s），第一次运行时会照常推理", self.name, e)
+            else:
+                log.info("%s：已空跑一次推理（%.0f ms），第一次运行不用再等", self.name,
+                         (time.perf_counter() - t0) * 1000)
+            holder.warmed = True
 
     def setup(self, ctx=None):
         if self.get("model_path"):

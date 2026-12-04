@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -22,6 +23,16 @@ def app():
 def _pump(app, n=5):
     for _ in range(n):
         app.processEvents()
+
+
+def _wait_mode(w, app, timeout=10.0):
+    """进出运行模式是在后台做的：等它做完、界面收好尾。"""
+    end = time.monotonic() + timeout
+    while w.mode_switching and time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.01)
+    _pump(app)
+    assert not w.mode_switching
 
 
 def test_main_window_end_to_end(app, tmp_path):
@@ -68,12 +79,12 @@ def test_main_window_end_to_end(app, tmp_path):
 
         # run mode start/stop
         w.toggle_run_mode(True)
-        _pump(app)
+        _wait_mode(w, app)
         assert w.run_mode and w.runners["main"].running and w.comm.devices["plc"].connected
         r = w.runners["main"].trigger(wait=True, timeout=5)
         assert r is not None and r.status_text in ("OK", "NG")
         w.toggle_run_mode(False)
-        _pump(app)
+        _wait_mode(w, app)
         assert not w.runners["main"].running
 
         # switch flow

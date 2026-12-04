@@ -133,7 +133,7 @@ class Camera(ABC):
                 return True
             self.only_if_free = True
             try:
-                self.open()
+                self.ensure_open()
                 return True
             except CameraBusy as e:
                 log.info("相机 %s 先不打开：%s。运行到取图时再接手", self.name, e)

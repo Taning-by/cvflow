@@ -52,6 +52,7 @@ def _brief(v) -> str:
 
 class MainWindow(QMainWindow):
     preload_message = Signal(str)        # 后台预加载线程 → 状态栏（跨线程只能走信号）
+    mode_switched = Signal(int, bool, list)   # 后台进入 / 退出运行模式做完了：(第几次切换, 目标, 启动时的问题)
 
     #: 中央三个工作区（图像、流程、脚本）均分时的相对权重。脚本要写代码，给得和图像一样宽。
     CENTER_WEIGHTS = (3.0, 2.0, 3.0)
@@ -71,6 +72,8 @@ class MainWindow(QMainWindow):
         self.current_flow = ""
         self.selected_node: str | None = None
         self.run_mode = False
+        self._mode_thread: threading.Thread | None = None   # 后台进出运行模式的线程（见 toggle_run_mode）
+        self._mode_gen = 0
         self._dirty = False
         self._pending_result: RunResult | None = None
         self._center_sizes: list[int] = []
@@ -102,6 +105,7 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_menu()
         self.preload_message.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        self.mode_switched.connect(self._on_mode_switched)
         self._vars_timer.timeout.connect(self.variables_panel.refresh)
 
         s = QSettings()
@@ -1005,8 +1009,18 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ solution lifecycle
     def _teardown_current(self) -> None:
+        # 关窗口 / 换方案：后台正在进出运行模式的话等它做完，这里同步收尾，它的结果不再处理
+        thread, self._mode_thread = self._mode_thread, None
+        self._mode_gen += 1
+        if thread is not None:
+            thread.join()
+        self.act_run_mode.setEnabled(True)
         if self.run_mode:
+            self.run_mode = False
+            self.act_run_mode.blockSignals(True)
             self.act_run_mode.setChecked(False)
+            self.act_run_mode.blockSignals(False)
+            self._apply_mode_ui(False)
         self._edit_loop_timer.stop()
         for r in self.runners.values():
             r.stop()
@@ -1039,7 +1053,12 @@ class MainWindow(QMainWindow):
         self._set_current_flow(next(iter(sol.flows), ""))
         self._dirty = False
         self._update_title()
-        for graph in sol.flows.values():        # 打开方案就开始加载模型，等用户点运行时通常已经就绪
+        self._preload_all()                     # 打开方案就开始加载模型、打开相机，等用户点运行时通常已经就绪
+
+    def _preload_all(self) -> None:
+        if self.solution is None:
+            return
+        for graph in self.solution.flows.values():
             for node in graph.nodes.values():
                 self._preload_node(node)
 
@@ -1294,7 +1313,7 @@ class MainWindow(QMainWindow):
             else:
                 ms = (time.perf_counter() - t0) * 1000
                 if ms > 50:                          # 已经加载过时会立刻返回，没必要提示
-                    self.preload_message.emit(tr("{name}: model ready ({ms:.0f} ms)").format(name=n.name, ms=ms))
+                    self.preload_message.emit(tr("{name}: ready ({ms:.0f} ms)").format(name=n.name, ms=ms))
             finally:
                 self._preloading.discard(n.id)
 
@@ -1489,7 +1508,7 @@ class MainWindow(QMainWindow):
 
     def run_once(self) -> None:
         r = self.runner
-        if r is None:
+        if r is None or self.mode_switching:
             return
         if self.run_mode:
             r.trigger(Trigger(TriggerSource.MANUAL))
@@ -1500,42 +1519,99 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
 
+    @property
+    def mode_switching(self) -> bool:
+        """正在后台进入 / 退出运行模式。"""
+        return self._mode_thread is not None
+
     def toggle_run_mode(self, on: bool) -> None:
+        """进入 / 退出运行模式。
+
+        连设备、打开相机、加载模型、停流程都可能要好几秒到几十秒（PLC 没开时连接要等到超时），
+        全放在后台线程里做，界面不卡；做完由 ``_on_mode_switched`` 回到界面线程收尾。
+        切换期间编辑一律锁住，运行模式按钮也先不让再点。
+        """
+        if self.mode_switching:
+            self._sync_mode_action(self.run_mode)    # 上一次还没切完：按钮回到正在切往的那一边
+            return
         if on == self.run_mode:
             return
         self.run_mode = on
+        self._edit_loop_timer.stop()
+        self._apply_continuous(False)
+        self._set_editing_locked(True)
+        self._sync_mode_action(on)
+        self.act_run_mode.setEnabled(False)
+        self.act_run.setEnabled(False)
+        self.status_run.setText(tr("Starting run mode…") if on else tr("Stopping run mode…"))
+        self._mode_gen += 1
+        gen, comm, runners = self._mode_gen, self.comm, list(self.runners.items())
+
+        def work() -> None:
+            errors: list[str] = []
+            try:
+                if on:
+                    errors += comm.connect_all() if comm else []
+                    for name, r in runners:
+                        errors += [f"[{name}] {e}" for e in r.start()]
+                else:
+                    for _name, r in runners:
+                        r.stop()
+            except Exception as e:                   # noqa: BLE001 - 兜底：别让按钮一直灰着
+                log.exception("%s运行模式时出错", "进入" if on else "退出")
+                errors.append(str(e))
+            self.mode_switched.emit(gen, on, errors)
+
+        self._mode_thread = threading.Thread(target=work, name="cvflow-run-mode", daemon=True)
+        self._mode_thread.start()
+
+    def _on_mode_switched(self, gen: int, on: bool, errors: list) -> None:
+        if gen != self._mode_gen:
+            return                                   # 关窗口 / 换方案时已经同步收尾过了
+        self._mode_thread = None
+        self.act_run_mode.setEnabled(True)
+        self.act_run.setEnabled(True)
+        if on and errors:
+            QMessageBox.warning(self, tr("Run mode"), tr("Started with problems:\n") + "\n".join(errors))
+        self._apply_mode_ui(on)
+        if not on:
+            # 退出运行模式时相机关了、模型放了：后台重新准备好，下次运行或再进运行模式不用再等
+            self._preload_all()
+
+    def _sync_mode_action(self, on: bool) -> None:
+        if self.act_run_mode.isChecked() != on:
+            self.act_run_mode.blockSignals(True)
+            self.act_run_mode.setChecked(on)
+            self.act_run_mode.blockSignals(False)
+
+    def _set_editing_locked(self, locked: bool) -> None:
+        self.scene.set_locked(locked)
+        self.param_panel.set_locked(locked)
+        self.palette.setEnabled(not locked)
+        for a in (self.act_add_flow, self.act_del_flow, self.act_new, self.act_open):
+            a.setEnabled(not locked)
+
+    def _apply_mode_ui(self, on: bool) -> None:
+        """运行模式切好以后，界面跟上：按钮、状态条、编辑锁、连续运行。"""
+        self._apply_continuous(self.continuous.isChecked())
         if on:
-            self._edit_loop_timer.stop()
-            errors = self.comm.connect_all() if self.comm else []
-            for name, r in self.runners.items():
-                errors += [f"[{name}] {e}" for e in r.start()]
-            if errors:
-                QMessageBox.warning(self, tr("Run mode"), tr("Started with problems:\n") + "\n".join(errors))
-            self._apply_continuous(self.continuous.isChecked())
             self.act_run_mode.setText(tr("■ Stop run mode"))
             self.act_run_mode.setIcon(make_icon("stop", C["ng"]))
             self.status_run.setText(tr("RUN MODE"))
             self.status_run.setStyleSheet(soft_chip_style("#FFFFFF", C["ok"], C["ok"], "QLabel#statusChip"))
         else:
-            for r in self.runners.values():
-                r.stop()
             self.act_run_mode.setText(tr("● Start run mode"))
             self.act_run_mode.setIcon(make_icon("record", C["ok"]))
             self.status_run.setText(tr("edit mode"))
             self.status_run.setStyleSheet(soft_chip_style(C["muted"], C["panel2"], C["border"], "QLabel#statusChip"))
-            self._apply_continuous(self.continuous.isChecked())
-        self.scene.set_locked(on)
-        self.param_panel.set_locked(on)
+        self._set_editing_locked(on)
         self._sync_code_state()
-        self.palette.setEnabled(not on)
-        self.flow_combo.setEnabled(not on)
-        for a in (self.act_add_flow, self.act_del_flow, self.act_new, self.act_open):
-            a.setEnabled(not on)
-        if self.act_run_mode.isChecked() != on:
-            self.act_run_mode.setChecked(on)
+        self._sync_mode_action(on)
         self.comm_panel.refresh()
 
     def _apply_continuous(self, on: bool) -> None:
+        if self.mode_switching:
+            return                                   # 切完运行模式时按勾选状态再设
         interval = max(0.0, float(self.interval.value()))
         if self.run_mode:
             self._edit_loop_timer.stop()

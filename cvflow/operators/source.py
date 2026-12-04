@@ -214,6 +214,16 @@ class CameraSource(Node):
             cfg["features"] = self.get("features")
         return cfg
 
+    def preload(self) -> None:
+        """打开方案后由界面在后台线程调用：先把相机打开，第一次运行不用再等一秒左右开相机。
+
+        和 ``setup`` 做的是同一件事，做完就算初始化过了，关方案、退出运行模式时照常关相机。
+        """
+        if not self.enabled or self._is_setup:
+            return
+        self.setup()
+        self._is_setup = True
+
     def setup(self, ctx=None):
         cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config(),
                                            owner=(self.id, self.name))

@@ -93,6 +93,15 @@ def pump(app, ms=0):
     app.processEvents()
 
 
+def wait_mode(win, app, timeout=10.0):
+    """进出运行模式是在后台做的：等它做完、界面收好尾。"""
+    end = time.monotonic() + timeout
+    while win.mode_switching and time.monotonic() < end:
+        pump(app, 20)
+    pump(app)
+    assert not win.mode_switching, "运行模式切换没有在限定时间内完成"
+
+
 def plain(text: str) -> str:
     import re
     return re.sub(r"<[^>]+>|&nbsp;", " ", text)
@@ -858,10 +867,10 @@ def test_ui_script_is_read_only_in_run_mode(win, app):
     """运行模式下参数面板整体锁住，脚本也一样：产线在跑，不能边跑边改算法。"""
     node = add_script_node(win, app)
     win.open_code_editor(node.id); pump(app)
-    win.toggle_run_mode(True); pump(app)
+    win.toggle_run_mode(True); wait_mode(win, app)
     assert win.code_edit.isReadOnly() and not win.btn_code_apply.isEnabled()
     assert "只读" in win.code_status.text()
-    win.toggle_run_mode(False); pump(app)
+    win.toggle_run_mode(False); wait_mode(win, app)
     assert not win.code_edit.isReadOnly()
 
 
@@ -898,7 +907,7 @@ def test_ui_run_once_autorun_continuous(win, app):
 
 
 def test_ui_run_mode_locks_editing_and_triggers(win, modal, app):
-    win.act_run_mode.trigger(); pump(app)
+    win.act_run_mode.trigger(); wait_mode(win, app)
     assert win.run_mode and win.status_run.text() == "运行模式" and win.act_run_mode.text() == "退出运行模式"
     assert not win.palette.isEnabled() and not win.param_panel.widget().isEnabled()
     assert win.scene.add_node("preprocess.blur", QPointF(0, 0)) is None and "运行模式" in win.statusBar().currentMessage()
@@ -906,7 +915,7 @@ def test_ui_run_mode_locks_editing_and_triggers(win, modal, app):
     win.act_run.trigger(); pump(app, 400)
     assert win.runner.stats.count == before + 1
     assert win.comm.devices["plc"].connected
-    win.act_run_mode.trigger(); pump(app)
+    win.act_run_mode.trigger(); wait_mode(win, app)
     assert not win.run_mode and win.palette.isEnabled() and win.status_run.text() == "编辑模式"
 
 
@@ -2010,3 +2019,62 @@ def test_ui_comm_ads_device_points_and_symbol_picker(win, modal, monkeypatch, ap
             if d.kind == "ads":
                 d.disconnect()
         sim.stop()
+
+
+# =============================================================== 运行模式：后台切换、可以换着看流程
+def test_ui_run_mode_starts_in_the_background(win, app, monkeypatch):
+    """进入运行模式时连设备、开相机、加载模型都在后台做，界面不卡；做完再把界面切过去。"""
+    from cvflow.core.runtime import FlowRunner
+    real = FlowRunner.start
+
+    def slow_start(self):
+        time.sleep(0.6)
+        return real(self)
+    monkeypatch.setattr(FlowRunner, "start", slow_start)
+    t0 = time.monotonic()
+    win.act_run_mode.trigger()
+    assert time.monotonic() - t0 < 0.3
+    assert win.mode_switching and win.status_run.text() == "正在进入运行模式…"
+    assert not win.act_run_mode.isEnabled() and not win.palette.isEnabled()
+    win.act_run_mode.trigger()                       # 切换中再点一下不起作用
+    assert win.act_run_mode.isChecked()
+    wait_mode(win, app)
+    assert win.run_mode and win.status_run.text() == "运行模式" and win.act_run_mode.isEnabled()
+    assert all(r.running for r in win.runners.values())
+    win.act_run_mode.trigger()
+    assert win.status_run.text() == "正在退出运行模式…"
+    wait_mode(win, app)
+    assert not win.run_mode and win.palette.isEnabled() and not any(r.running for r in win.runners.values())
+
+
+def test_ui_flows_can_be_switched_in_run_mode(win, app):
+    """运行模式下可以换着看别的流程，看的那个流程照样锁着不能改。"""
+    win.toggle_run_mode(True); wait_mode(win, app)
+    assert win.flow_combo.isEnabled()
+    win.flow_combo.setCurrentText("learning"); pump(app)
+    assert win.current_flow == "learning"
+    assert win.scene.add_node("preprocess.blur", QPointF(0, 0)) is None
+    assert win.runners["main"].running and win.runners["learning"].running
+    win.flow_combo.setCurrentText("main"); pump(app)
+    assert win.current_flow == "main"
+    win.toggle_run_mode(False); wait_mode(win, app)
+
+
+def test_ui_closing_while_run_mode_is_starting_stops_cleanly(app, settings, modal, monkeypatch):
+    from cvflow.core.runtime import FlowRunner
+    from cvflow.ui.main_window import MainWindow
+    real = FlowRunner.start
+
+    def slow_start(self):
+        time.sleep(0.4)
+        return real(self)
+    monkeypatch.setattr(FlowRunner, "start", slow_start)
+    w = MainWindow(str(DEMO))
+    w.show(); pump(app)
+    runners = list(w.runners.values())
+    w.toggle_run_mode(True)
+    assert w.mode_switching
+    w._dirty = False
+    w.close(); pump(app, 50)
+    assert not w.mode_switching and not w.run_mode
+    assert not any(r.running for r in runners)

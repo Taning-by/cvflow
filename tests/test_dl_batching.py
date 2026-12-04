@@ -1493,3 +1493,49 @@ def test_force_utf8_output_leaves_utf8_streams_alone():
         assert sys.stdout is stream and stream.encoding.lower().replace("-", "") == "utf8"
     finally:
         sys.stdout = old
+
+
+# ---------------------------------------------------------------- 预加载时空跑一次推理
+def test_dl_preload_runs_one_warm_up_inference(cls_model, monkeypatch):
+    """显卡上第一次推理要多花一两秒：预加载时先空跑掉，第一次运行就不用再等。"""
+    from cvflow.operators import dl
+    calls = []
+    real = dl._OnnxBase._warm_up
+
+    def spy(self, holder):
+        calls.append(holder.warmed)
+        real(self, holder)
+    monkeypatch.setattr(dl._OnnxBase, "_warm_up", spy)
+    node = reg.create("dl.onnx_classifier", values=cls_values(cls_model))
+    node.preload()
+    holder = dl._SESSIONS[node._preloaded_key]
+    assert holder.warmed and calls == [False]
+    other = reg.create("dl.onnx_classifier", values=cls_values(cls_model))
+    other.preload()                                   # 同一份会话只空跑一次
+    assert calls == [False, True]
+    g = Graph("warm")
+    g.add_node(node)
+    eng = Engine(g)
+    assert eng.setup_nodes() == []
+    node.unload(), other.unload()
+    eng.teardown_nodes()
+
+
+def test_dl_setup_warms_up_a_session_that_was_not_preloaded(cls_model):
+    from cvflow.operators import dl
+    before = dl.active_sessions()
+    node = reg.create("dl.onnx_classifier", values=cls_values(cls_model))
+    g = Graph("warm2")
+    g.add_node(node)
+    eng = Engine(g)
+    assert eng.setup_nodes() == []
+    assert node._runner.holder.warmed
+    eng.teardown_nodes()
+    assert dl.active_sessions() == before
+
+
+def test_dl_warm_up_failure_is_not_an_error(cls_model):
+    """节点的宽高和模型对不上时空跑会失败：不报错，留给真正运行时去报。"""
+    node = reg.create("dl.onnx_classifier", values=cls_values(cls_model, width=16, height=16))
+    node.preload()
+    node.unload()

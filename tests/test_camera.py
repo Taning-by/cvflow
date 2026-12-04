@@ -573,3 +573,29 @@ def test_a_frame_sent_with_the_trigger_is_not_grabbed_again(reg, slow_camera):
     assert r.ok and r.node_results[a.id].outputs["frame_id"] == 99
     assert set(_grab_threads(slow_camera)) == {"B", "C"}
     eng.teardown_nodes()
+
+
+def test_camera_preload_opens_the_camera_and_teardown_closes_it(reg, slow_camera):
+    """打开方案后后台先把相机打开；关方案（teardown）时照常关掉。"""
+    from cvflow.camera import camera_manager
+    from cvflow.core import Graph
+    from cvflow.core.engine import Engine
+    g = Graph("pre")
+    n = _cam(reg, g, "P")
+    n.preload()
+    cam = camera_manager.get("P")
+    assert cam is not None and cam.is_open and n._is_setup
+    eng = Engine(g)
+    assert eng.setup_nodes() == []
+    eng.teardown_nodes()
+    assert not cam.is_open
+
+
+def test_camera_preload_skips_a_disabled_node(reg, slow_camera):
+    from cvflow.camera import camera_manager
+    from cvflow.core import Graph
+    g = Graph("pre2")
+    n = _cam(reg, g, "Q")
+    n.set_enabled(False)
+    n.preload()
+    assert camera_manager.get("Q") is None and not n._is_setup
