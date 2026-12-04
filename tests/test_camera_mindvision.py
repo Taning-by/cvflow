@@ -502,13 +502,14 @@ def test_config_file_that_did_not_load_is_an_error(fake_sdk, tmp_path):
 
 def add_getters(sdk, **state):
     """给假 SDK 配上读状态的函数。"""
-    st = {"trigger": 0, "ae": 1, "exposure": 30000.0, "gain": 2.0, "rgb": (118, 100, 160)}
+    st = {"trigger": 0, "ae": 1, "exposure": 30000.0, "gain": 2.0, "rgb": (118, 100, 160), "mirror": (0, 0)}
     st.update(state)
     sdk.CameraGetTriggerMode = lambda hc: st["trigger"]
     sdk.CameraGetAeState = lambda hc: st["ae"]
     sdk.CameraGetExposureTime = lambda hc: st["exposure"]
     sdk.CameraGetAnalogGainX = lambda hc: st["gain"]
     sdk.CameraGetGain = lambda hc: st["rgb"]
+    sdk.CameraGetMirror = lambda hc, d: st["mirror"][d]    # 真 SDK 返回 0/1：0=水平 1=垂直
     return st
 
 
@@ -516,12 +517,13 @@ def test_opening_logs_what_the_camera_actually_runs_with(fake_sdk, caplog, tmp_p
     """打开时把相机实际用的那一套读回来写进日志：和厂商软件里的数一对，就知道配置文件加载上没有。"""
     path = _config_file(tmp_path)
     sdk = fake_sdk()
-    add_getters(sdk, trigger=1, ae=1, exposure=1200000.0)
+    add_getters(sdk, trigger=1, ae=1, exposure=1200000.0, mirror=(1, 0))
     cam = make_cam(param_file=path)
     with caplog.at_level("INFO", logger="cvflow.camera"):
         cam.open()
     line = next(r.getMessage() for r in caplog.records if "已打开" in r.getMessage())
-    for want in (f"配置文件 {path}", "触发=软触发", "曝光=1200 毫秒（自动曝光）", "增益=2 倍", "R/G/B 增益=118/100/160"):
+    for want in (f"配置文件 {path}", "触发=软触发", "曝光=1200 毫秒（自动曝光）", "增益=2 倍", "R/G/B 增益=118/100/160",
+                 "软件镜像=左右"):
         assert want in line, want
     cam.close()
 
@@ -532,6 +534,17 @@ def test_opening_logs_what_the_camera_actually_runs_with(fake_sdk, caplog, tmp_p
     with caplog.at_level("INFO", logger="cvflow.camera"):
         cam.open()
     assert "没有指定配置文件" in next(r.getMessage() for r in caplog.records if "已打开" in r.getMessage())
+    cam.close()
+
+
+@pytest.mark.parametrize("mirror, want", [((0, 0), "软件镜像=关"), ((1, 0), "软件镜像=左右"),
+                                          ((0, 1), "软件镜像=上下"), ((1, 1), "软件镜像=左右+上下")])
+def test_software_mirror_is_read_back(fake_sdk, mirror, want):
+    """软件镜像在电脑上的 SDK 里做，厂商软件里勾了带不过来，只能靠配置文件——读回来才知道文件里有没有。"""
+    add_getters(fake_sdk(), mirror=mirror)
+    cam = make_cam()
+    cam.open()
+    assert want in cam.describe_state()
     cam.close()
 
 

@@ -389,6 +389,12 @@ class MindVisionCamera(Camera):
                 rgb = []
             if len(rgb) == 3 and None not in rgb:
                 parts.append("R/G/B 增益=" + "/".join(str(v) for v in rgb))
+        # 软件镜像是电脑上的 SDK 在 CameraImageProcess 里做的，不在相机里，厂商软件里勾了不会带过来，
+        # 只能靠配置文件；读回来写上，才知道加载完配置文件镜像到底开没开。0=水平（左右）1=垂直（上下）
+        mirror = [_as_int(_read(mvsdk, "CameraGetMirror", h, d)) for d in (0, 1)]
+        if None not in mirror:
+            on = [label for label, flag in zip(("左右", "上下"), mirror) if flag]
+            parts.append("软件镜像=" + ("+".join(on) or "关"))
         return "；".join(parts) or "这个版本的 SDK 读不出相机状态"
 
     def _note_slow_grab(self, wait_s: float, process_s: float) -> None:
