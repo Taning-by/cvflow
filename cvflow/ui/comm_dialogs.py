@@ -555,7 +555,10 @@ class ReceiveRuleDialog(_BaseDialog):
         self.source.setCurrentIndex(max(0, self.source.findData(rule.source)))
         self.match = QComboBox()
         self.pattern = QLineEdit(rule.pattern)
-        self.point = QComboBox(); self.point.setEditable(True)
+        # 候选要等选了设备才知道（见 _sync_points）；规则里存的数据点先放进编辑框，填候选时会原样留着。
+        # 以前这里没放：打开已有的规则这一栏是空的，点「确定」就把绑好的数据点清掉了
+        self.point = QComboBox(); self.point.setEditable(True); self.point.setInsertPolicy(QComboBox.NoInsert)
+        self.point.setEditText(rule.point)
         self.address = QSpinBox(); self.address.setRange(0, 65535); self.address.setValue(int(rule.address))
         self.value = QDoubleSpinBox(); self.value.setRange(-1e9, 1e9); self.value.setDecimals(3)
         self.value.setValue(float(rule.value))

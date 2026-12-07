@@ -148,7 +148,7 @@ class NodeView(QGraphicsView):
             tog = menu.addAction(tr("Disable") if node.enabled else tr("Enable"))
             tog.triggered.connect(lambda: self._scene.set_node_enabled(node.id, not node.enabled))
             dup = menu.addAction(tr("Duplicate"))
-            dup.triggered.connect(lambda: self._duplicate(node))
+            dup.triggered.connect(lambda: self._scene.duplicate_node(node.id))
         if self._scene.selectedItems():
             menu.addSeparator()
             menu.addAction(tr("Delete selected")).triggered.connect(self._scene.remove_selected)
@@ -156,14 +156,6 @@ class NodeView(QGraphicsView):
         menu.addAction(tr("Fit view (F)")).triggered.connect(self.fit_all)
         menu.setAttribute(Qt.WA_DeleteOnClose, True)
         menu.popup(global_pos)   # 非阻塞弹出
-
-    def _duplicate(self, node) -> None:
-        new = self._scene.add_node(node.type_id, QPointF(node.position[0] + 30, node.position[1] + 30))
-        if new is not None:
-            new.values = {k: v for k, v in node.values.items()}
-            new.name = ""                                   # 先清空，避免自己占用一个编号
-            new.name = self._scene.graph.unique_name(node.name)
-            self._scene.node_items[new.id].update()
 
     # ---- drag & drop from palette ----
     def dragEnterEvent(self, event) -> None:

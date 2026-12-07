@@ -17,6 +17,7 @@ class NodeScene(QGraphicsScene):
     node_selected = Signal(object)        # node id or None
     node_enabled_changed = Signal(str, bool)
     node_double_clicked = Signal(str)
+    node_duplicated = Signal(str)         # 复制出来的新节点的 id（带着模型 / 相机设置，主窗口据此预加载）
     trigger_requested = Signal(str)       # 节点上的触发图标被点了（只触发这一路）
     graph_changed = Signal()
     message = Signal(str)
@@ -95,6 +96,33 @@ class NodeScene(QGraphicsScene):
         node = registry.create(type_id)
         node.name = self.graph.unique_name(tr(node.label))
         node.position = [pos.x(), pos.y()]
+        return self._insert(node)
+
+    def duplicate_node(self, node_id: str) -> Node | None:
+        """复制一个节点：参数（包括脚本代码）、启用状态、节点状态原样带过去，连线不带。
+
+        走的是"存成方案再读回来"的同一条路（``to_dict`` → ``from_dict``）：参数逐个经 ``set`` 写入，
+        端口个数这类跟着参数变的东西才会一起重建。**副本要先做完整再放进场景**——放进去的那一刻
+        它就被选中，画布上的端口和右边的参数面板都是照当时的值建的。以前是先放一个默认节点、
+        再把参数换掉，端口和面板就一直停在默认值上（面板里再点一下"应用"还会把默认代码写回去），
+        看上去等于新建了一个节点。
+        """
+        if self._locked:
+            self.message.emit(tr("Stop run mode to edit the flow"))
+            return None
+        src = self.graph.nodes.get(node_id)
+        if src is None:
+            return None
+        d = src.to_dict()
+        d.pop("id", None)                             # 副本自己生成新 id
+        d["name"] = self.graph.unique_name(src.name)
+        d["position"] = [src.position[0] + 30, src.position[1] + 30]
+        node = self._insert(type(src).from_dict(d))
+        self.node_duplicated.emit(node.id)
+        return node
+
+    def _insert(self, node: Node) -> Node:
+        """把一个已经准备好的节点放进流程和场景，并选中它。"""
         self.graph.add_node(node)
         it = self._add_item(node)
         self.clearSelection()

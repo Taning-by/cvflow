@@ -137,6 +137,7 @@ class MainWindow(QMainWindow):
         self.scene.node_selected.connect(self._on_node_selected)
         self.scene.node_double_clicked.connect(self._on_node_double_clicked)
         self.scene.node_enabled_changed.connect(self._on_node_enabled_changed)
+        self.scene.node_duplicated.connect(self._on_node_duplicated)
         self.scene.graph_changed.connect(self._on_graph_changed)
         self.scene.trigger_requested.connect(self._on_trigger_requested)
         # 节点上的触发图标据此显示"正在触发"：问当前流程的 FlowRunner
@@ -1291,6 +1292,13 @@ class MainWindow(QMainWindow):
         g = self.graph
         node = g.nodes.get(node_id) if g else None
         if node is not None and enabled:
+            self._preload_node(node)
+
+    def _on_node_duplicated(self, node_id: str) -> None:
+        """复制出来的节点带着选好的模型：和打开方案时一样先在后台加载，别留到第一次运行再等。"""
+        g = self.graph
+        node = g.nodes.get(node_id) if g else None
+        if node is not None:
             self._preload_node(node)
 
     def _preload_node(self, node) -> None:

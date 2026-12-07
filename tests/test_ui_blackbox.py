@@ -412,6 +412,56 @@ def test_ui_editor_context_menu_add_duplicate_disable(win, app):
     assert item.node.enabled is False
 
 
+def test_ui_editor_duplicate_carries_params_code_and_ports(win, app):
+    """右键「复制」出来的节点要和原来的一模一样：参数、脚本代码、端口个数都带过去（回归）。
+
+    曾经的问题：先放一个默认节点、再把参数换掉——画布上的端口和参数面板都停在默认值上，
+    面板里显示的是默认代码，看上去等于新建了一个节点。
+    """
+    from cvflow.ui.code_editor import CodeEditor
+    view = win.view
+    code = "def process(ctx, inputs, params, state):\n    return {'out1': 42}\n"
+    src = win.scene.add_node("script.python", QPointF(-300, 260)); pump(app)
+    for name, value in (("code", code), ("input_count", 1), ("output_count", 6)):
+        win._on_param_changed(src.id, name, value)
+    pump(app)
+    src.state["calib"] = {"h": [1.0, 2.0]}
+    cam = node_by_name(win, "取图")
+    win.graph.add_link(cam.id, "image", src.id, "image")
+    win.scene.set_graph(win.graph); pump(app)
+    links_before = len(win.graph.links)
+
+    item = win.scene.node_items[src.id]
+    p = view_pos(view, item.mapToScene(QPointF(80, 12)))
+    mouse(app, view.viewport(), QEvent.MouseButtonPress, p, Qt.RightButton); mouse(app, view.viewport(), QEvent.MouseButtonRelease, p, Qt.RightButton)
+    menus = [m for m in view.findChildren(QMenu) if m.isVisible()]
+    next(a for a in menus[0].actions() if a.text() == "复制").trigger(); menus[0].close(); pump(app)
+
+    new = node_by_name(win, f"{src.name} 2")
+    assert new is not None and new.id != src.id and type(new) is type(src)
+    assert new.values == src.values and new.get("code") == code
+    assert new.position == [src.position[0] + 30, src.position[1] + 30]
+    # 端口跟着参数走：节点上、画布上都是 1 进 6 出，不是默认的 4 进 4 出
+    assert [p.name for p in new.inputs] == ["image", "in1"]
+    assert [p.name for p in new.outputs] == ["image"] + [f"out{i}" for i in range(1, 7)]
+    new_item = win.scene.node_items[new.id]
+    assert list(new_item.inputs) == ["image", "in1"] and "out6" in new_item.outputs
+    # 复制出来就选中它，参数面板显示的是带过来的值
+    assert win.selected_node == new.id and new_item.isSelected()
+    assert spin(win.param_panel, "输入个数").value() == 1 and spin(win.param_panel, "输出个数").value() == 6
+    assert win.param_panel.findChild(CodeEditor).toPlainText() == code
+    # 节点状态也带过去，但两个节点各用各的；连线不带
+    assert new.state == {"calib": {"h": [1.0, 2.0]}}
+    new.state["calib"]["h"].append(3.0); new.set("output_count", 2)
+    assert src.state["calib"]["h"] == [1.0, 2.0] and src.get("output_count") == 6
+    assert len(win.graph.links) == links_before and not win.graph.input_links(new.id)
+    # 运行模式下流程是锁住的：不能复制
+    count = len(win.graph.nodes)
+    win.scene.set_locked(True)
+    assert win.scene.duplicate_node(src.id) is None and len(win.graph.nodes) == count
+    win.scene.set_locked(False)
+
+
 def test_ui_editor_clicking_a_partly_visible_node_does_not_move_it(win, app):
     """放大后点选一个只露出一半的节点：视图不该滚动，节点也不该被挪走（回归）。
 
@@ -1083,6 +1133,54 @@ def test_ui_comm_rule_action_can_trigger_a_path(win, modal, monkeypatch, app):
     row = panel.rx_table.rowCount() - 1
     assert panel.rx_table.item(row, 5).text().startswith("触发节点")
     assert panel.rx_table.item(row, 6).text() == f"main / {trig.name}"
+
+
+def test_ui_comm_rule_keeps_its_data_point_when_reopened(win, modal, monkeypatch, app):
+    """触发规则绑了数据点：再打开对话框要看得见它，直接点确定也不能把它清掉（回归）。
+
+    曾经的问题：对话框打开时没把规则里的数据点填回去，那一栏是空的，一点确定就存成了空，
+    规则退回按寄存器地址 0 触发，现场看到的是"数据点绑不上"。
+    """
+    from PySide6.QtWidgets import QTabWidget
+    from cvflow.ui import comm_dialogs as cd
+    win.bottom_tabs.setCurrentWidget(win.comm_panel); pump(app)
+    panel = win.comm_panel
+    rx_tab = panel.rx_table.parent()
+    panel.findChild(QTabWidget).setCurrentWidget(rx_tab); pump(app)
+
+    def fill(self):
+        self.name.setText("按数据点触发")
+        self.source.setCurrentIndex(self.source.findData("datapoint"))
+        self.match.setCurrentIndex(self.match.findData("rising"))
+        self.point.setEditText("triggerbd1")                 # 手填：这台设备上没有这个候选
+        return QDialog.Accepted
+    monkeypatch.setattr(cd.ReceiveRuleDialog, "exec", fill)
+    button(rx_tab, "添加").click(); pump(app)
+    row = panel.rx_table.rowCount() - 1
+    assert win.comm.receive_rules[row].point == "triggerbd1"
+    assert panel.rx_table.item(row, 4).text() == "triggerbd1"
+
+    seen = {}
+
+    def reopen(self):
+        seen["point"] = self.point.currentText()
+        seen["visible"] = not self.point.isHidden()
+        return QDialog.Accepted                              # 什么都不改，直接确定
+    monkeypatch.setattr(cd.ReceiveRuleDialog, "exec", reopen)
+    panel.rx_table.setCurrentCell(row, 0)
+    button(rx_tab, "编辑").click(); pump(app)
+    assert seen == {"point": "triggerbd1", "visible": True}
+    assert win.comm.receive_rules[row].point == "triggerbd1"
+    assert panel.rx_table.item(row, 4).text() == "triggerbd1"
+
+    # 数据点在设备的候选里时一样要选中它；换一台设备，填好的名字也留着
+    rule = win.comm.receive_rules[row]
+    dlg = cd.ReceiveRuleDialog(panel, rule, [("d1", "plc1"), ("d2", "plc2")], ["main"], [],
+                               {"d1": ["triggerbd1", "triggerbd2"], "d2": ["other"]}, {})
+    dlg.device.setCurrentIndex(dlg.device.findData("d1"))
+    assert dlg.point.currentText() == "triggerbd1" and dlg.point.findText("triggerbd2") >= 0
+    dlg.device.setCurrentIndex(dlg.device.findData("d2"))
+    assert dlg.point.currentText() == "triggerbd1" and dlg.result().point == "triggerbd1"
 
 
 def test_ui_comm_debug_manual_send_log_filter_and_export(win, modal, monkeypatch, app, tmp_path):
