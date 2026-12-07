@@ -22,6 +22,8 @@
 
 release-info 分支里只有 latest.json 这一个文件，和代码分支互不相干：发版不会在代码分支上多出提交，
 你当前检出的分支、工作区里没提交的改动也都不会被动到。推送走的就是平时 git push 的那条路。
+
+不想敲命令可以用窗口版 tools/publish_gui.py（Windows 上双击 tools\\publish_gui.bat），做的事一样。
 """
 from __future__ import annotations
 
