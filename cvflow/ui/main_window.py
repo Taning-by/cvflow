@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, 
 from .. import bug_report
 from ..comm import CommManager, set_manager
 from ..core import FlowRunner, Graph, Solution, Trigger, TriggerSource, events, paths, registry
+from ..core.graph import MIGRATIONS
 from ..core.registry import UnknownNodeType, dir_key
 from ..core.node import Node, NodeStatus
 from ..core.engine import RunResult, align_overlays
@@ -1096,11 +1097,10 @@ class MainWindow(QMainWindow):
         try:
             sol = Solution.load(path, load_plugins=False)    # 插件由软件自己管，不跟着方案加载
         except UnknownNodeType as e:
-            sol = self._open_with_missing_plugins(path, e)
+            QMessageBox.critical(self, tr("Open failed"), self._missing_plugins_text(path, e))
+            return
         except Exception as e:
             QMessageBox.critical(self, tr("Open failed"), f"{path}\n\n{type(e).__name__}: {e}")
-            return
-        if sol is None:
             return
         self._bind_solution(sol)
         QSettings().setValue("last_file", path)
@@ -1818,8 +1818,8 @@ class MainWindow(QMainWindow):
     # 插件加载与否只由软件自己决定，和打开哪个方案、哪个流程无关：
     #   · 软件设置（QSettings 的 plugin_dirs）里是「启动时自动加载的文件夹」，启动时只加载它们；
     #     「加载插件文件夹…」加载一个文件夹的同时把它记进去（勾上）。
-    #   · 方案文件里也记着用到的插件文件夹（Solution.plugin_dirs），界面里不拿它加载——它给命令行用，
-    #     以及打开方案缺插件时提示该加载哪个文件夹。
+    #   · 方案文件里也记着用到的插件文件夹（Solution.plugin_dirs），界面里不读它，只给命令行用。
+    #     方案用到的插件不在名单里就打不开。
     # 菜单里取消勾选的文件夹先留在列表里（不勾），这时节点还能用；点「重新加载插件」才真正卸掉：
     # 节点库里没了，列表里也去掉，就像从来没加载过。没点重新加载就重启，同样不再加载。
     @staticmethod
@@ -1994,29 +1994,17 @@ class MainWindow(QMainWindow):
                 log.exception("%s：释放资源失败", node.name)
             node._is_setup = False
 
-    def _open_with_missing_plugins(self, path: str, err: UnknownNodeType) -> Solution | None:
-        """方案用到了没加载的插件节点：方案里记着插件文件夹的话，问一下要不要加载进软件再打开。"""
-        folder = Path(path).resolve().parent
+    @staticmethod
+    def _missing_plugins_text(path: str, err: UnknownNodeType) -> str:
+        """方案用到了插件名单里没有加载的节点：说打不开，列出缺的节点类型。"""
         try:
-            recorded = json.loads(Path(path).read_text(encoding="utf-8")).get("plugin_dirs") or []
-        except Exception:                            # noqa: BLE001 - 读不出来就当没记
-            recorded = []
-        dirs = [str((Path(d) if Path(d).is_absolute() else folder / d).resolve()) for d in recorded]
-        offer = [d for d in dirs if Path(d).is_dir() and self._find_plugin_dir(d) is None]
-        head = f"{path}\n\n这个方案用到了没有加载的插件节点（{err}）。"
-        if not offer:
-            where = ("\n\n方案里记的插件文件夹：\n" + "\n".join(f"  {d}" for d in dirs)) if dirs else ""
-            QMessageBox.critical(self, tr("Open failed"), head + where)
-            return None
-        ask = (head + "\n方案里记着这些插件文件夹：\n" + "\n".join(f"  {d}" for d in offer)
-               + "\n\n加载这些插件文件夹再打开吗？")
-        if QMessageBox.question(self, tr("Open solution"), ask, QMessageBox.Yes | QMessageBox.No,
-                                QMessageBox.Yes) != QMessageBox.Yes:
-            return None
-        if self._add_plugin_dirs(offer) is None:
-            return None
-        try:
-            return Solution.load(path, load_plugins=False)
-        except Exception as e:                       # noqa: BLE001 - 加载了还是打不开：照实说
-            QMessageBox.critical(self, tr("Open failed"), f"{path}\n\n{type(e).__name__}: {e}")
-            return None
+            d = json.loads(Path(path).read_text(encoding="utf-8"))
+            types = []
+            for fd in d.get("flows", []):
+                for fix in MIGRATIONS:
+                    fd = fix(fd)
+                types += [str(n.get("type", "")) for n in fd.get("nodes", [])]
+        except Exception:                            # noqa: BLE001 - 读不出来就只报第一个
+            types = []
+        missing = list(dict.fromkeys(t for t in types if t and not registry.has(t))) or [err.type_id]
+        return f"{path}\n\n无法打开这个方案：用到的插件节点没有加载（{'、'.join(missing)}）。"

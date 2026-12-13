@@ -26,6 +26,10 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDou
 ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / "examples" / "solutions" / "demo_holes.json"
 
+from cvflow.core import registry as _registry  # noqa: E402
+# 示例方案用着 examples/plugins 里的节点：相当于软件的插件名单里有这个文件夹，否则示例方案打不开
+_registry.load_plugin_dir(ROOT / "examples" / "plugins")
+
 
 # ---------------------------------------------------------------- 公共夹具
 @pytest.fixture(scope="module")
@@ -1581,15 +1585,11 @@ def _palette_labels(win) -> list[str]:
             for i in range(tree.topLevelItemCount()) for j in range(tree.topLevelItem(i).childCount())]
 
 
-#: 示例方案 demo_holes 用着这里的节点：夹具打开它时会问要不要加载，测试里答"是"，它就进了启动名单
-EXAMPLE_PLUGINS = str((ROOT / "examples" / "plugins").resolve())
-
-
 def _startup_menu(win, app) -> list[tuple[str, bool]]:
-    """「启动时自动加载的文件夹」里列的文件夹和勾没勾（不算 examples/plugins）。"""
+    """「启动时自动加载的文件夹」里列的文件夹和勾没勾。"""
     sub = menu_action(win, "插件(&P)", "启动时自动加载的文件夹").menu()
     sub.aboutToShow.emit(); pump(app)
-    return [(a.text(), a.isChecked()) for a in sub.actions() if a.isCheckable() and a.text() != EXAMPLE_PLUGINS]
+    return [(a.text(), a.isChecked()) for a in sub.actions() if a.isCheckable()]
 
 
 def _toggle_startup_folder(win, app, text: str) -> None:
@@ -1745,28 +1745,56 @@ def test_ui_plugins_reload_asks_before_removing_nodes_whose_plugin_is_gone(win, 
         registry.unload_plugin_dir(plug)
 
 
-def test_ui_plugins_opening_a_solution_does_not_load_its_plugins_silently(win, modal, tmp_path, app):
-    """方案文件里记着插件文件夹，但软件没加载它：打开时不偷偷加载，先问；同意才加载进软件（记进启动名单）。"""
+def _solution_using_plugin(tmp_path, type_id: str, label: str):
+    """一个用着插件节点的方案（存盘时插件文件夹记进了方案文件），然后插件卸掉：软件里没加载它。"""
     from cvflow.core import Solution, registry
-    from PySide6.QtWidgets import QMessageBox
     plug = tmp_path / "theirs"
-    _write_plugin(plug, "bbtest.theirs", "方案里的节点")
+    _write_plugin(plug, type_id, label)
     registry.load_plugin_dir(plug)
     sol = Solution("uses")
-    sol.add_flow(name="main").add_node(registry.create("bbtest.theirs"))
+    sol.add_flow(name="main").add_node(registry.create(type_id))
     path = tmp_path / "uses.json"
-    sol.save(path)                                       # 方案里记下了插件文件夹
+    sol.save(path)
     registry.unload_plugin_dir(plug)
+    assert str(plug.resolve()) in json.loads(path.read_text(encoding="utf-8"))["plugin_dirs"]
+    return plug, path
+
+
+def test_ui_plugins_solution_needing_an_unloaded_plugin_cannot_be_opened(win, modal, tmp_path, app):
+    """方案用到的插件不在软件的名单里：报打不开，不问要不要加载、也不偷偷加载方案里记的插件文件夹。"""
+    from cvflow.core import registry
+    plug, path = _solution_using_plugin(tmp_path, "bbtest.theirs", "方案里的节点")
+    before = win.solution
     try:
-        modal.answers["question"] = QMessageBox.No
         win.open_solution(str(path)); pump(app)
-        assert any(str(plug.resolve()) in t for t in modal.texts("question"))
-        assert not registry.has("bbtest.theirs") and win.solution.path != path.resolve()
-        modal.answers["question"] = QMessageBox.Yes
+        (msg,) = modal.texts("critical")
+        assert "无法打开" in msg and "bbtest.theirs" in msg and str(plug.resolve()) not in msg
+        assert not modal.texts("question")
+        assert not registry.has("bbtest.theirs") and win.solution is before
+        assert _startup_menu(win, app) == []
+        # 用户自己从「插件」菜单加载了它，方案就能打开
+        modal.answers["getExistingDirectory"] = str(plug)
+        menu_action(win, "插件(&P)", "加载插件文件夹…").trigger(); pump(app)
         win.open_solution(str(path)); pump(app)
-        assert registry.has("bbtest.theirs") and win.solution.path == path.resolve()
-        assert _startup_menu(win, app) == [(str(plug.resolve()), True)]
+        assert win.solution.path == path.resolve()
     finally:
+        registry.unload_plugin_dir(plug)
+
+
+def test_ui_startup_says_the_last_solution_cannot_open_when_its_plugin_is_not_loaded(app, settings, modal, tmp_path):
+    """启动时上次的方案用着名单里没有的插件：报打不开，给一个空方案。"""
+    from cvflow.core import registry
+    from cvflow.ui.main_window import MainWindow
+    plug, path = _solution_using_plugin(tmp_path, "bbtest.startup", "启动时的节点")
+    settings.setValue("last_file", str(path))
+    w = MainWindow()
+    try:
+        pump(app)
+        assert any("无法打开" in t and "bbtest.startup" in t for t in modal.texts("critical"))
+        assert not modal.texts("question") and not registry.has("bbtest.startup")
+        assert w.solution is not None and w.solution.path is None
+    finally:
+        w.close(); pump(app)
         registry.unload_plugin_dir(plug)
 
 
@@ -1784,7 +1812,7 @@ def test_ui_startup_gives_an_empty_solution_when_the_last_one_cannot_open(app, s
     w = MainWindow()
     try:
         pump(app)
-        assert any("未知的节点类型" in t for t in modal.texts("critical"))
+        assert any("无法打开" in t and "nowhere.missing" in t for t in modal.texts("critical"))
         assert w.solution is not None and list(w.solution.flows) == ["main"] and w.solution.path is None
     finally:
         w.close(); pump(app)

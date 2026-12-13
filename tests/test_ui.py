@@ -12,6 +12,10 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / "examples" / "solutions" / "demo_holes.json"
+
+from cvflow.core import registry as _registry  # noqa: E402
+# 示例方案用着 examples/plugins 里的节点：相当于软件的插件名单里有这个文件夹，否则示例方案打不开
+_registry.load_plugin_dir(ROOT / "examples" / "plugins")
 SHOT_DIR = Path(os.environ.get("CVFLOW_SHOT_DIR", "")) if os.environ.get("CVFLOW_SHOT_DIR") else None
 
 
