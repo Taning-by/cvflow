@@ -62,6 +62,9 @@ class NodeResult:
     #: 它在原始帧里的位置就是这个（见 ``Image.origin``）。把几个节点的叠加层合到同一张图上
     #: 显示（「全部叠加层」、渲染节点）时按它平移，裁剪前后两张图上画的东西才对得齐。
     origin: tuple[int, int] = (0, 0)
+    #: 这个节点这一次是几点跑完的（``time.time()``）。界面上和耗时写在一起，一眼看出它刚才到底跑没跑。
+    #: 跑了的是跑完的时刻；禁用、跳过的节点没有执行，记的是轮到它的时刻
+    finished_at: float = field(default_factory=time.time)
 
 
 def frame_origin(*groups) -> tuple[int, int]:
@@ -461,6 +464,7 @@ class Engine:
             nres.error = _describe(e)
             log.error("[%s] %s%s", node.name, nres.error, _details(e), exc_info=not _is_ours(e))
         nres.time_ms = (time.perf_counter() - t0) * 1000
+        nres.finished_at = time.time()
         nres.overlays = ctx._end()
 
     def run_node(self, node_id: str, previous: RunResult | None, trigger: Any = None) -> NodeResult:

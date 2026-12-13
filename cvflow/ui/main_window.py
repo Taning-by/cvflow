@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
 import threading
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, 
 from .. import bug_report
 from ..comm import CommManager, set_manager
 from ..core import FlowRunner, Graph, Solution, Trigger, TriggerSource, events, paths, registry
+from ..core.registry import UnknownNodeType, dir_key
 from ..core.node import Node, NodeStatus
 from ..core.engine import RunResult, align_overlays
 from ..core.events import EventBus
@@ -82,7 +84,11 @@ class MainWindow(QMainWindow):
         self._roi_target: tuple[str, str] = ("", "")            # 正在摆框的 (节点, 参数)
         self._code_applied = ""                    # 已应用的脚本原文，用来判断"有没有改动"
         self._default_docks = False
-        self._preloading: set[str] = set()      # 正在后台加载模型的节点，避免重复开线程
+        self._preloading: set[int] = set()      # 正在后台加载模型的节点（按对象），避免重复开线程
+        # 插件菜单里列的文件夹（启动时从软件设置读出来，加载新文件夹时追加），以及其中取消了勾选、
+        # 等「重新加载插件」时才卸掉的那些。见下面 plugins 一节。
+        self._plugin_dirs: list[str] = []
+        self._plugin_dirs_off: set[str] = set()
         self._update_checker = None             # 后台查更新的对象（见 check_for_updates）
         self._update_dialog = None
         self._update_manual = False             # 这一次检查是不是用户从菜单里点的
@@ -902,8 +908,10 @@ class MainWindow(QMainWindow):
         cam = m.addMenu("相机(&C)")
         cam.addAction(QAction("相机管理…", self, triggered=self._camera_dialog))
         p = m.addMenu(tr("&Plugins"))
-        p.addAction(QAction(tr("Load plugin folder…"), self, triggered=self._load_plugin_dir))
-        p.addAction(QAction(tr("Reload plugins"), self, triggered=self._reload_plugins))
+        self.act_load_plugins = QAction(tr("Load plugin folder…"), self, triggered=self._load_plugin_dir)
+        self.act_reload_plugins = QAction(tr("Reload plugins"), self, triggered=self._reload_plugins)
+        p.addAction(self.act_load_plugins)
+        p.addAction(self.act_reload_plugins)
         self.plugin_dirs_menu = p.addMenu(tr("Folders loaded at startup"))
         self.plugin_dirs_menu.aboutToShow.connect(self._fill_plugin_dirs_menu)
         h = m.addMenu(tr("&Help"))
@@ -1086,9 +1094,13 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard():
             return
         try:
-            sol = Solution.load(path)
+            sol = Solution.load(path, load_plugins=False)    # 插件由软件自己管，不跟着方案加载
+        except UnknownNodeType as e:
+            sol = self._open_with_missing_plugins(path, e)
         except Exception as e:
             QMessageBox.critical(self, tr("Open failed"), f"{path}\n\n{type(e).__name__}: {e}")
+            return
+        if sol is None:
             return
         self._bind_solution(sol)
         QSettings().setValue("last_file", path)
@@ -1307,9 +1319,9 @@ class MainWindow(QMainWindow):
         界面线程一步都不能卡：加载一个检测模型到显存常常要好几秒。失败不弹窗，
         只写日志与状态栏——真正运行时还会再试一次，那时才是该报错的地方。
         """
-        if type(node).preload is Node.preload or node.id in self._preloading or not node.enabled:
+        if type(node).preload is Node.preload or id(node) in self._preloading or not node.enabled:
             return                                   # 不支持预加载 / 已经在加载 / 已禁用
-        self._preloading.add(node.id)
+        self._preloading.add(id(node))
 
         def work(n=node):
             t0 = time.perf_counter()
@@ -1323,7 +1335,7 @@ class MainWindow(QMainWindow):
                 if ms > 50:                          # 已经加载过时会立刻返回，没必要提示
                     self.preload_message.emit(tr("{name}: ready ({ms:.0f} ms)").format(name=n.name, ms=ms))
             finally:
-                self._preloading.discard(n.id)
+                self._preloading.discard(id(n))
 
         threading.Thread(target=work, name="cvflow-preload", daemon=True).start()
 
@@ -1596,7 +1608,8 @@ class MainWindow(QMainWindow):
         self.scene.set_locked(locked)
         self.param_panel.set_locked(locked)
         self.palette.setEnabled(not locked)
-        for a in (self.act_add_flow, self.act_del_flow, self.act_new, self.act_open):
+        for a in (self.act_add_flow, self.act_del_flow, self.act_new, self.act_open,
+                  self.act_load_plugins, self.act_reload_plugins):
             a.setEnabled(not locked)
 
     def _apply_mode_ui(self, on: bool) -> None:
@@ -1655,7 +1668,11 @@ class MainWindow(QMainWindow):
         self.scene.refresh_status()
         self.results_panel.show_result(result, self.graph)
         self.param_panel.refresh()
-        self.param_panel.set_result(self._node_result(self.selected_node))
+        nres = self._node_result(self.selected_node)
+        if nres is not None:
+            # 这一次跑的是别的支路、没轮到选中的节点时不清空：面板上留着它上一次的输出和运行时刻，
+            # 不会跳成"运行一次流程"，看时刻就知道它最近一次是什么时候跑的
+            self.param_panel.set_result(nres)
         self._update_image(result)
         if self._code_target is not None:
             self._code_note = None
@@ -1798,10 +1815,13 @@ class MainWindow(QMainWindow):
         self._mark_dirty()
 
     # ------------------------------------------------------------------ plugins
-    # 插件文件夹记在两个地方：
-    #   · 软件自己（QSettings 的 plugin_dirs）——加载过一次，以后每次启动都自动加载，和开哪个方案无关；
-    #   · 方案文件（Solution.plugin_dirs）——方案拷到别的电脑、或用命令行跑时，靠它找到插件。
-    # 以前只有后者：没存方案、新建方案、换一个方案，重开软件后插件就没了，得重新导入。
+    # 插件加载与否只由软件自己决定，和打开哪个方案、哪个流程无关：
+    #   · 软件设置（QSettings 的 plugin_dirs）里是「启动时自动加载的文件夹」，启动时只加载它们；
+    #     「加载插件文件夹…」加载一个文件夹的同时把它记进去（勾上）。
+    #   · 方案文件里也记着用到的插件文件夹（Solution.plugin_dirs），界面里不拿它加载——它给命令行用，
+    #     以及打开方案缺插件时提示该加载哪个文件夹。
+    # 菜单里取消勾选的文件夹先留在列表里（不勾），这时节点还能用；点「重新加载插件」才真正卸掉：
+    # 节点库里没了，列表里也去掉，就像从来没加载过。没点重新加载就重启，同样不再加载。
     @staticmethod
     def _remembered_plugin_dirs() -> list[str]:
         v = QSettings().value("plugin_dirs", [])
@@ -1809,59 +1829,194 @@ class MainWindow(QMainWindow):
             v = [v]
         return [str(d) for d in (v or []) if d]
 
-    def _remember_plugin_dir(self, d: str) -> None:
-        d = str(Path(d).resolve())
-        dirs = self._remembered_plugin_dirs()
-        if d not in dirs:
-            QSettings().setValue("plugin_dirs", dirs + [d])
+    def _find_plugin_dir(self, d: str) -> str | None:
+        """``d`` 在不在菜单的列表里（同一个文件夹换个写法也算），在就返回列表里的写法。"""
+        key = dir_key(d)
+        return next((x for x in self._plugin_dirs if dir_key(x) == key), None)
 
-    def _forget_plugin_dir(self, d: str) -> None:
-        QSettings().setValue("plugin_dirs", [x for x in self._remembered_plugin_dirs() if x != d])
-        self.statusBar().showMessage(tr("{d} will not be loaded at the next start").format(d=d), 6000)
+    def _enabled_plugin_dirs(self) -> list[str]:
+        return [d for d in self._plugin_dirs if d not in self._plugin_dirs_off]
+
+    def _save_plugin_dirs(self) -> None:
+        """勾着的文件夹就是下次启动要加载的。"""
+        QSettings().setValue("plugin_dirs", self._enabled_plugin_dirs())
 
     def _load_remembered_plugins(self) -> int:
         """启动时把记住的插件文件夹都加载一遍。文件夹暂时不在（U 盘、网络盘）就跳过，不从名单里删。"""
-        n = 0
+        self._plugin_dirs, self._plugin_dirs_off = [], set()
         for d in self._remembered_plugin_dirs():
-            n += len(registry.load_plugin_dir(d))
-        return n
+            if self._find_plugin_dir(d) is None:
+                self._plugin_dirs.append(d)
+        return sum(len(registry.load_plugin_dir(d)) for d in self._plugin_dirs)
 
     def _fill_plugin_dirs_menu(self) -> None:
-        self.plugin_dirs_menu.clear()
-        dirs = self._remembered_plugin_dirs()
-        if not dirs:
-            self.plugin_dirs_menu.addAction(tr("(none)")).setEnabled(False)
+        m = self.plugin_dirs_menu
+        m.clear()
+        if not self._plugin_dirs:
+            m.addAction(tr("(none)")).setEnabled(False)
             return
-        for d in dirs:
+        for d in self._plugin_dirs:
             missing = "" if Path(d).is_dir() else tr(" (folder not found)")
             # 挂在子菜单名下：下次重填时 clear() 会把它一起释放，不会越攒越多
-            a = QAction(d + missing, self.plugin_dirs_menu, checkable=True, checked=True)
-            a.setToolTip(tr("Uncheck to stop loading this folder at startup"))
-            a.triggered.connect(lambda checked=False, x=d: self._forget_plugin_dir(x))
-            self.plugin_dirs_menu.addAction(a)
+            a = QAction(d + missing, m, checkable=True, checked=d not in self._plugin_dirs_off)
+            a.triggered.connect(lambda checked, x=d: self._set_plugin_dir_enabled(x, checked))
+            m.addAction(a)
+
+    def _set_plugin_dir_enabled(self, d: str, on: bool) -> None:
+        if on:
+            self._plugin_dirs_off.discard(d)
+        else:
+            self._plugin_dirs_off.add(d)
+        self._save_plugin_dirs()
 
     def _load_plugin_dir(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, tr("Plugin folder"))
-        if not d or not self.solution:
+        if self.run_mode or self.mode_switching:
             return
-        found = registry.load_plugin_dir(d)
-        self._remember_plugin_dir(d)
-        if d not in self.solution.plugin_dirs:
-            self.solution.plugin_dirs.append(d)
-            self._mark_dirty()
-        self.palette.reload()
-        self.statusBar().showMessage(tr("loaded {n} node type(s) from {d}").format(n=len(found), d=d), 5000)
+        d = QFileDialog.getExistingDirectory(self, tr("Plugin folder"))
+        if not d:
+            return
+        n = self._add_plugin_dirs([d])
+        if n is not None:
+            self.statusBar().showMessage(tr("loaded {n} node type(s) from {d}").format(n=n, d=d), 5000)
+
+    def _add_plugin_dirs(self, dirs: list[str]) -> int | None:
+        """加载这些文件夹并记进启动名单（勾上）；已经加载过的重新加载一遍。
+
+        返回加载到的节点类型数；用户在确认框里取消了返回 None，什么都没变。
+        """
+        dirs = [self._find_plugin_dir(d) or str(Path(d).resolve()) for d in dirs]
+        res = self._apply_plugins(unload=dirs, load=dirs)
+        if res is None:
+            return None
+        for d in dirs:
+            if d in self._plugin_dirs:
+                self._plugin_dirs_off.discard(d)
+            else:
+                self._plugin_dirs.append(d)
+        self._save_plugin_dirs()
+        return res[0]
 
     def _reload_plugins(self) -> None:
-        if not self.solution:
+        """勾着的文件夹重新加载（改了插件代码后用），取消勾选的卸掉并从列表里去掉。"""
+        if self.run_mode or self.mode_switching:
             return
-        base = self.solution.path.parent if self.solution.path else Path.cwd()
-        dirs: list[Path] = []
-        for d in list(self.solution.plugin_dirs) + self._remembered_plugin_dirs():
-            p = Path(d)
-            p = (p if p.is_absolute() else base / p).resolve()
-            if p not in dirs:
-                dirs.append(p)
-        n = sum(len(registry.load_plugin_dir(p)) for p in dirs)
+        keep = self._enabled_plugin_dirs()
+        res = self._apply_plugins(unload=list(self._plugin_dirs), load=keep)
+        if res is None:
+            return
+        n, replaced = res
+        dropped = len(self._plugin_dirs) - len(keep)
+        self._plugin_dirs, self._plugin_dirs_off = keep, set()
+        self._save_plugin_dirs()
+        msg = tr("reloaded {n} plugin node type(s)").format(n=n)
+        if dropped:
+            msg += f"，去掉了 {dropped} 个插件文件夹"
+        if replaced:
+            msg += f"，流程里 {replaced} 个插件节点已换成新代码"
+        self.statusBar().showMessage(msg, 8000)
+
+    def _apply_plugins(self, unload: list[str], load: list[str]) -> tuple[int, int] | None:
+        """卸掉 ``unload`` 里的文件夹、再加载 ``load`` 里的，然后让当前方案里的插件节点跟上。
+
+        节点的类型换了新代码的，照"存盘再打开"的办法重建（参数、名字、位置、连线都留着）；
+        类型没了的（文件夹取消了勾选、插件文件删了或改了 type_id），先问用户，同意才从流程里删掉，
+        不同意就把注册表撤回原样、返回 None。否则返回 (加载到的节点类型数, 换成新代码的节点数)。
+        """
+        if any(r.busy for r in self.runners.values()):
+            # 支路触发在后台线程里跑，正跑着的节点不能换
+            QMessageBox.information(self, tr("Reload plugins"), "流程正在运行，等这次跑完再加载插件。")
+            return None
+        snap = registry.snapshot()
+        for d in unload:
+            registry.unload_plugin_dir(d)
+        n = sum(len(registry.load_plugin_dir(d)) for d in load)
+        stale: list[tuple[Graph, Node]] = []
+        orphans: list[tuple[Graph, Node]] = []
+        for g in (self.solution.flows.values() if self.solution else ()):
+            for node in g.nodes.values():
+                if not registry.has(node.type_id):
+                    orphans.append((g, node))
+                elif type(node) is not registry.get(node.type_id):
+                    stale.append((g, node))
+        if orphans and not self._confirm_remove_plugin_nodes(orphans):
+            registry.restore(snap)
+            return None
+        replaced = self._refresh_plugin_nodes(stale, orphans)
         self.palette.reload()
-        self.statusBar().showMessage(tr("reloaded {n} plugin node type(s)").format(n=n), 5000)
+        return n, replaced
+
+    def _confirm_remove_plugin_nodes(self, orphans: list[tuple[Graph, Node]]) -> bool:
+        shown = [f"  · 流程「{g.name}」：{node.name}（{node.type_id}）" for g, node in orphans[:12]]
+        if len(orphans) > len(shown):
+            shown.append(f"  …… 一共 {len(orphans)} 个")
+        text = ("下面这些节点用的插件要卸掉了，继续会把它们和连到它们的线从流程里删掉：\n"
+                + "\n".join(shown) + "\n\n要继续吗？")
+        return QMessageBox.question(self, tr("Reload plugins"), text, QMessageBox.Yes | QMessageBox.No,
+                                    QMessageBox.No) == QMessageBox.Yes
+
+    def _refresh_plugin_nodes(self, stale: list[tuple[Graph, Node]],
+                              orphans: list[tuple[Graph, Node]]) -> int:
+        """流程里的旧插件节点换成新代码、删掉插件没了的节点，画布跟着重画。返回换掉的节点数。"""
+        if not stale and not orphans:
+            return 0
+        changed = False
+        for g, node in orphans:
+            self._release_node(node)
+            g.remove_node(node.id)
+            changed = True
+        fresh: list[Node] = []
+        for g, node in stale:
+            new = registry.node_from_dict(node.to_dict())
+            self._release_node(node)
+            if g.replace_node(new):
+                changed = True                        # 有连线接不上、被丢掉了
+            fresh.append(new)
+        g = self.graph
+        if g is not None:
+            sel = self.selected_node
+            self.scene.set_graph(g)                   # 端口、外观都照新代码重画
+            self.scene.set_locked(self.run_mode)
+            if sel in g.nodes:
+                self.scene.select_node(sel)
+        if changed:
+            self._on_graph_changed()
+        for node in fresh:
+            self._preload_node(node)
+        return len(fresh)
+
+    @staticmethod
+    def _release_node(node: Node) -> None:
+        """旧节点不再用了：放掉它在 setup 里占的资源（相机、模型）。"""
+        if node._is_setup:
+            try:
+                node.teardown()
+            except Exception:                        # noqa: BLE001 - 放资源失败不影响换新
+                log.exception("%s：释放资源失败", node.name)
+            node._is_setup = False
+
+    def _open_with_missing_plugins(self, path: str, err: UnknownNodeType) -> Solution | None:
+        """方案用到了没加载的插件节点：方案里记着插件文件夹的话，问一下要不要加载进软件再打开。"""
+        folder = Path(path).resolve().parent
+        try:
+            recorded = json.loads(Path(path).read_text(encoding="utf-8")).get("plugin_dirs") or []
+        except Exception:                            # noqa: BLE001 - 读不出来就当没记
+            recorded = []
+        dirs = [str((Path(d) if Path(d).is_absolute() else folder / d).resolve()) for d in recorded]
+        offer = [d for d in dirs if Path(d).is_dir() and self._find_plugin_dir(d) is None]
+        head = f"{path}\n\n这个方案用到了没有加载的插件节点（{err}）。"
+        if not offer:
+            where = ("\n\n方案里记的插件文件夹：\n" + "\n".join(f"  {d}" for d in dirs)) if dirs else ""
+            QMessageBox.critical(self, tr("Open failed"), head + where)
+            return None
+        ask = (head + "\n方案里记着这些插件文件夹：\n" + "\n".join(f"  {d}" for d in offer)
+               + "\n\n加载这些插件文件夹再打开吗？")
+        if QMessageBox.question(self, tr("Open solution"), ask, QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.Yes) != QMessageBox.Yes:
+            return None
+        if self._add_plugin_dirs(offer) is None:
+            return None
+        try:
+            return Solution.load(path, load_plugins=False)
+        except Exception as e:                       # noqa: BLE001 - 加载了还是打不开：照实说
+            QMessageBox.critical(self, tr("Open failed"), f"{path}\n\n{type(e).__name__}: {e}")
+            return None

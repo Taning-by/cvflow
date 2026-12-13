@@ -103,6 +103,27 @@ def test_gate_skips_downstream(reg):
     assert r.node_results[down.id].outputs["value"] == 5
 
 
+def test_node_results_record_when_each_node_ran(reg):
+    """每个节点的结果带着几点跑完的（界面上和耗时写在一起，看它到底跑没跑）；跳过的也有。"""
+    g = Graph("when")
+    a = g.add_node(reg.create("source.constant", values={"kind": "float", "value": "1"}))
+    e = g.add_node(reg.create("logic.expression", values={"expression": "a + 1"}))
+    t = g.add_node(reg.create("preprocess.threshold"))            # 必填输入没接：跳过
+    g.add_link(a.id, "value", e.id, "a")
+    eng = Engine(g)
+    t0 = time.time()
+    r1 = eng.run()
+    t1 = time.time()
+    for nid in (a.id, e.id, t.id):
+        assert t0 <= r1.node_results[nid].finished_at <= t1
+    assert r1.node_results[a.id].finished_at <= r1.node_results[e.id].finished_at   # 按执行顺序
+    time.sleep(0.01)
+    r2 = eng.run()
+    assert r2.node_results[e.id].finished_at > r1.node_results[e.id].finished_at
+    solo = eng.run_node(e.id, r2)                                   # 脚本试运行也记
+    assert solo.finished_at >= r2.node_results[e.id].finished_at
+
+
 def test_unconnected_required_input_is_skipped(reg):
     g = Graph()
     t = g.add_node(reg.create("preprocess.threshold"))
@@ -268,6 +289,95 @@ def test_solution_records_the_folder_of_plugin_nodes_it_uses(tmp_path, reg):
         assert reg.has("coretest.hello") and Engine(s2.flows["main"]).run().node(n.name).outputs["v"] == 7
     finally:
         reg.unregister("coretest.hello")
+
+
+def _write_core_plugin(folder, type_id: str, value: int, extra_out: str = "") -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    outs = "Port('v', DataType.INT)" + (f", Port({extra_out!r}, DataType.INT)" if extra_out else "")
+    (folder / "plug.py").write_text(
+        "from cvflow.core import Node, Port, Param, DataType\n"
+        f"class P(Node):\n    type_id={type_id!r}; category='t'; label='p'\n"
+        f"    inputs=[Port('x', DataType.INT)]\n    outputs=[{outs}]\n"
+        "    params=[Param('k', 1, 'int')]\n"
+        f"    def process(self, ctx, inputs):\n        return {{'v': {value}}}\n", encoding="utf-8")
+
+
+def test_solution_can_be_opened_without_loading_its_plugin_folders(tmp_path, reg):
+    """界面里插件由软件自己管：打开方案时不跟着加载方案里记的插件文件夹，缺插件就是缺插件。"""
+    from cvflow.core.registry import UnknownNodeType
+    plug = tmp_path / "plugs"
+    _write_core_plugin(plug, "coretest.noload", 1)
+    reg.load_plugin_dir(plug)
+    try:
+        sol = Solution("s")
+        sol.add_flow(name="main").add_node(reg.create("coretest.noload"))
+        p = tmp_path / "s.json"
+        sol.save(p)
+        reg.unload_plugin_dir(plug)
+        with pytest.raises(UnknownNodeType) as e:
+            Solution.load(p, load_plugins=False)
+        assert e.value.type_id == "coretest.noload" and "未知的节点类型" in str(e.value)
+        assert not reg.has("coretest.noload")
+        Solution.load(p)                                  # 命令行照旧：跟着方案加载
+        assert reg.has("coretest.noload")
+    finally:
+        reg.unregister("coretest.noload")
+
+
+def test_registry_unloads_a_plugin_folder_and_gives_back_the_builtin_it_replaced(tmp_path, reg):
+    builtin = reg.get("source.constant")
+    plug = tmp_path / "plugs"; plug.mkdir()
+    (plug / "a.py").write_text(
+        "from cvflow.core import Node\n"
+        "class Mine(Node):\n    type_id='coretest.mine'; label='m'\n"
+        "class Shadow(Node):\n    type_id='source.constant'; label='shadow'\n", encoding="utf-8")
+    other = tmp_path / "other"
+    _write_core_plugin(other, "coretest.other", 1)
+    reg.load_plugin_dir(plug)
+    reg.load_plugin_dir(other)
+    try:
+        assert reg.get("source.constant") is not builtin
+        snap = reg.snapshot()
+        gone = reg.unload_plugin_dir(str(plug) + "/.")    # 同一个文件夹换个写法
+        assert sorted(gone) == ["coretest.mine", "source.constant"]
+        assert not reg.has("coretest.mine") and reg.get("source.constant") is builtin
+        assert reg.source_of("source.constant") == "builtin"
+        assert reg.has("coretest.other")                  # 别的文件夹不动
+        reg.restore(snap)                                 # 撤回
+        assert reg.has("coretest.mine") and reg.get("source.constant") is not builtin
+        reg.unload_plugin_dir(plug)
+        assert reg.get("source.constant") is builtin
+    finally:
+        reg.unload_plugin_dir(plug)
+        reg.unload_plugin_dir(other)
+        reg.register(builtin)
+
+
+def test_graph_replace_node_keeps_links_that_still_fit(tmp_path, reg):
+    """插件重新加载：节点换成新代码的同 id 实例，参数和还接得上的线都留着。"""
+    plug = tmp_path / "plugs"
+    _write_core_plugin(plug, "coretest.swap", 1, extra_out="w")
+    reg.load_plugin_dir(plug)
+    try:
+        g = Graph("main")
+        a = g.add_node(reg.create("source.constant", values={"kind": "int", "value": "3"}))
+        p = g.add_node(reg.create("coretest.swap", values={"k": 5}))
+        e1 = g.add_node(reg.create("logic.expression", name="e1", values={"expression": "a"}))
+        e2 = g.add_node(reg.create("logic.expression", name="e2", values={"expression": "a"}))
+        g.add_link(a.id, "value", p.id, "x")
+        g.add_link(p.id, "v", e1.id, "a")
+        g.add_link(p.id, "w", e2.id, "a")
+        _write_core_plugin(plug, "coretest.swap", 9)      # 新代码：输出 9，没有 w 了
+        reg.load_plugin_dir(plug)
+        new = reg.node_from_dict(p.to_dict())
+        assert type(new) is not type(p) and new.id == p.id and new.get("k") == 5
+        dropped = g.replace_node(new)
+        assert [l.src_port for l in dropped] == ["w"]
+        assert [(l.src_node, l.dst_node) for l in g.links] == [(a.id, p.id), (p.id, e1.id)]
+        assert g.nodes[p.id] is new
+        assert Engine(g).run().node(e1.name).outputs["value"] == 9
+    finally:
+        reg.unregister("coretest.swap")
 
 
 def test_plugin_bandit_learns(reg, plugins_dir):

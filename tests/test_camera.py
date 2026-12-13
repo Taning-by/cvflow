@@ -345,6 +345,88 @@ def test_camera_node_setup_does_not_reopen_an_open_camera(reg, pulsed_camera):
     node.teardown()
 
 
+class _DeviceCamera(Camera):
+    """假的硬触发相机，按序列号（source）区分实体相机：打开要一会儿，没开着时来的触发信号就丢了。"""
+
+    kind = "hik"
+    exclusive = True
+    OPEN_S = 0.3
+    devices: dict = {}                       # 序列号 → 正开着它的那个相机对象
+
+    def __init__(self, name, config=None):
+        super().__init__(name, config)
+        self.frames: queue.Queue = queue.Queue()
+
+    def open(self):
+        with self._own_device(str(self.config.get("source"))):
+            time.sleep(self.OPEN_S)
+            self.frames = queue.Queue()
+            _DeviceCamera.devices[str(self.config.get("source"))] = self
+            self.is_open = True
+
+    def close(self):
+        if _DeviceCamera.devices.get(str(self.config.get("source"))) is self:
+            del _DeviceCamera.devices[str(self.config.get("source"))]
+        self.is_open = False
+
+    def _grab_raw(self, timeout_s):
+        try:
+            return self.frames.get(timeout=timeout_s)
+        except queue.Empty:
+            return None
+
+    @classmethod
+    def pulse(cls, serial, value=0) -> bool:
+        cam = cls.devices.get(serial)
+        if cam is None:
+            return False                     # 相机没在采集：信号丢了
+        cam.frames.put(np.full((4, 4), value, np.uint8))
+        return True
+
+
+def test_hardware_trigger_lost_while_taking_over_a_shared_camera_is_explained(reg, monkeypatch):
+    """生产、标定两个相机名指着同一台相机、设置不同：标定第一次触发时才从生产手里接过相机、重开一次，
+    这期间到的硬触发信号相机收不到。报错要说清楚是这个原因，而不是"没有收到触发信号"；接过来以后照常出图。"""
+    from cvflow.camera import manager
+    from cvflow.core import FlowRunner, Graph, Trigger, TriggerSource
+    monkeypatch.setitem(manager.CAMERA_KINDS, "hik", _DeviceCamera)
+    _DeviceCamera.devices = {}
+
+    def flow(name, camera, exposure):
+        g = Graph(name)
+        n = g.add_node(reg.create("source.camera", name=f"{name}相机", values={
+            "camera": camera, "kind": "hik", "source": "SN1", "trigger_mode": "hardware",
+            "run_on_frame": False, "exposure_us": exposure, "timeout_s": 0.5}))
+        return FlowRunner(g), n
+
+    prod, prod_node = flow("生产", "2-1", 1000.0)
+    calib, calib_node = flow("标定", "cal", 5000.0)
+    try:
+        prod_node.preload()                  # 打开方案时生产先把相机开了；标定的先不打开
+        calib_node.preload()
+        assert manager.camera_manager.get("2-1").is_open and not manager.camera_manager.get("cal").is_open
+        prod.start(); calib.start()
+        job = threading.Thread(target=lambda: calib.trigger(Trigger(TriggerSource.COMM), wait=True, timeout=5))
+        job.start()
+        time.sleep(0.05)
+        assert not _DeviceCamera.pulse("SN1", 1)          # 标定第一个点：信号到的时候相机正在换人重开
+        job.join()
+        err = calib.last_result.node_results[calib_node.id].error
+        assert "还没打开" in err and "刚从相机名 '2-1' 手里接过来" in err and "设置改成一样" in err
+        assert "没有收到外部触发信号" not in err
+        for k in (2, 3):                                  # 接过来以后：后面的点照常出图
+            job = threading.Thread(target=lambda: calib.trigger(Trigger(TriggerSource.COMM), wait=True, timeout=5))
+            job.start()
+            time.sleep(0.05)
+            assert _DeviceCamera.pulse("SN1", k)
+            job.join()
+            r = calib.last_result
+            assert r.ok and int(r.node_results[calib_node.id].outputs["image"].data[0, 0]) == k
+    finally:
+        prod.stop(); calib.stop()
+        manager.camera_manager.close_all()
+
+
 def test_genicam_fetch_timeout_is_no_frame_not_an_error():
     """harvesters 的超时异常消息可能是空的，只能靠类型名认出来；认不出来的话等硬触发时每一轮都报错。"""
     from cvflow.camera.genicam_cam import GenICamCamera

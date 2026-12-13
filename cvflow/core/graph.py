@@ -61,6 +61,28 @@ class Graph:
         self.nodes.pop(node_id, None)
         self.links = [l for l in self.links if node_id not in (l.src_node, l.dst_node)]
 
+    def replace_node(self, node: Node) -> list[Link]:
+        """用一个同 id 的新节点顶替旧的（插件重新加载后换成新代码），连线尽量保留。
+
+        新节点上接不上的线（端口没了、类型对不上）丢掉，返回丢掉的那些。
+        """
+        if node.id not in self.nodes:
+            raise GraphError(f"流程 {self.name!r} 中没有节点 {node.id!r}")
+        self.nodes[node.id] = node
+        order = list(self.links)
+        touching = [l for l in order if node.id in (l.src_node, l.dst_node)]
+        self.links = [l for l in order if l not in touching]
+        dropped: list[Link] = []
+        for l in touching:
+            try:
+                self.add_link(l.src_node, l.src_port, l.dst_node, l.dst_port)
+            except GraphError as e:
+                log.warning("流程 %s：节点 %s 换成新代码后，连线 %s 接不上了，已丢弃（%s）",
+                            self.name, node.name, l.id, e)
+                dropped.append(l)
+        self.links.sort(key=order.index)          # 连线顺序照旧
+        return dropped
+
     def get_node(self, node_id: str) -> Node:
         try:
             return self.nodes[node_id]

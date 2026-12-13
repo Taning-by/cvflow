@@ -325,6 +325,7 @@ class CameraSource(Node):
         cam = camera_manager.get_or_create(self.get("camera"), self.get("kind"), self._config(),
                                            owner=(self.id, self.name))
         mode = str(self.get("trigger_mode"))
+        opened = None                            # 这次取图顺带打开了相机：(用了多少毫秒, 从哪个相机名手里接过来)
         if self._listening and not self._listen_denied:
             img = self._await_listener(float(self.get("timeout_s")))
         else:
@@ -333,8 +334,18 @@ class CameraSource(Node):
                     cam.ensure_open()
                     cam.software_trigger()
                 img = cam.grab(float(self.get("timeout_s")))
+                opened = cam.opened_in_grab
         if img is not None:
             return img
+        if mode == "hardware" and opened is not None:
+            ms, prev = opened
+            why = (f"这次取图时相机还没打开{f'（同一台相机，刚从相机名 {prev!r} 手里接过来）' if prev else ''}，"
+                   f"先打开用了 {ms:.0f} 毫秒。触发方式是硬触发：外部信号要是在相机打开、开始采集之前就到了，"
+                   f"相机收不到，这一张就丢了，后面的触发不受影响。"
+                   + ("同一台相机被几个设置不同的相机名（比如生产流程和标定流程）轮流用时，每换一次都要重开相机；"
+                      "两边的相机节点设置改成一样就共用一个连接，不用重开" if prev else
+                      "正常情况下相机在打开方案、进入运行模式时就已经打开了，看日志里这台相机前面为什么没开起来"))
+            raise NodeError(f"相机 {cam.name!r}：{self.get('timeout_s')} 秒内没有取到图像。{why}")
         if mode == "keep":
             why = "相机多半停在触发模式等信号——先把触发模式改成 off 自由采集试一次"
         elif mode == "hardware" and self._listening:

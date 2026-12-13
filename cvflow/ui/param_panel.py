@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import datetime
 import json
 import math
 from typing import Any
@@ -65,6 +66,15 @@ def _decimals(p: Param, value: float | None = None) -> int:
         if v and v < 10 ** -decimals:
             decimals = max(decimals, min(8, int(math.ceil(-math.log10(v))) + 3))
     return decimals
+
+
+def _clock(ts: float) -> tuple[str, str]:
+    """运行时刻的两种写法：(显示用, 悬停提示用)。今天的只写时分秒和毫秒，不是今天的带上月日。"""
+    t = datetime.datetime.fromtimestamp(ts)
+    full = t.strftime("%Y-%m-%d %H:%M:%S.") + f"{t.microsecond // 1000:03d}"
+    if t.date() == datetime.date.today():
+        return full[11:], full
+    return t.strftime("%m-%d %H:%M:%S"), full
 
 
 def _fmt(v) -> str:
@@ -412,9 +422,16 @@ class ParamPanel(QScrollArea):
             sec._badge = ""
             sec._sync()
             return
-        status = QLabel(f"{STATUS_GLYPH.get(res.status, '')} {STATUS_TEXT.get(res.status, res.status.value)}"
-                        f"　{res.time_ms:.2f} ms")
-        status.setStyleSheet(f"color:{STATUS_COLORS.get(res.status, C['muted'])}; font-weight:600")
+        # 状态 + 耗时 + 几点跑完的：时刻每跑一次就变，盯着它就知道这个节点刚才到底跑没跑
+        head = (f"{STATUS_GLYPH.get(res.status, '')} {STATUS_TEXT.get(res.status, res.status.value)}"
+                f"　{res.time_ms:.2f} ms")
+        color = STATUS_COLORS.get(res.status, C["muted"])
+        when, full = _clock(res.finished_at)
+        status = QLabel(f"<span style='color:{color}; font-weight:600'>{head}</span>"
+                        f"　<span style='color:{C['muted']}'>{when}</span>")
+        status.setTextFormat(Qt.RichText)
+        status.setWordWrap(True)                  # 面板窄时时刻折到下一行，不把面板撑宽
+        status.setToolTip(tr("Ran at {time}").format(time=full))
         form.addRow(self._label(tr("Status")), status)
         if res.error:
             e = QLabel(res.error)

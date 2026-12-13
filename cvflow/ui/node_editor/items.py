@@ -364,6 +364,9 @@ class NodeItem(QGraphicsItem):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+        sc = self.scene()
+        if sc is not None and hasattr(sc, "fit_scene_rect"):
+            sc.fit_scene_rect()                # 拖到边上去了：画布跟着扩，松手后能滚过去
 
     def hoverMoveEvent(self, event) -> None:
         rect = self.trigger_rect()

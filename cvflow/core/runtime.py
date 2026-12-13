@@ -509,21 +509,30 @@ class Solution:
 
     @classmethod
     def from_dict(cls, d: dict, reg: NodeRegistry | None = None, bus: EventBus | None = None,
-                  base_dir: Path | None = None) -> "Solution":
+                  base_dir: Path | None = None, load_plugins: bool = True) -> "Solution":
+        """``load_plugins=False``：不加载方案里记的插件文件夹（界面里插件由软件自己管，见主窗口）。"""
         reg = reg or default_registry
         reg.load_builtins()
         sol = cls(d.get("name", "solution"), bus)
         sol.plugin_dirs = list(d.get("plugin_dirs", []))
-        for pdir in sol.plugin_dirs:
-            p = Path(pdir)
-            if not p.is_absolute() and base_dir is not None:
-                p = base_dir / p
-            reg.load_plugin_dir(p)
+        if load_plugins:
+            for p in sol.plugin_dir_paths(base_dir):
+                reg.load_plugin_dir(p)
         sol.variables.from_dict(d.get("variables", {}))
         sol.comm_config = d.get("comm") or {"devices": [], "receive_rules": [], "send_rules": []}
         for gd in d.get("flows", []):
             sol.add_flow(Graph.from_dict(gd, reg))
         return sol
+
+    def plugin_dir_paths(self, base_dir: Path | None = None) -> list[Path]:
+        """``plugin_dirs`` 换成路径，相对路径按 ``base_dir``（方案所在的文件夹）展开。"""
+        out = []
+        for pdir in self.plugin_dirs:
+            p = Path(pdir)
+            if not p.is_absolute() and base_dir is not None:
+                p = base_dir / p
+            out.append(p)
+        return out
 
     def rebase(self, new_dir: Path) -> None:
         """Rewrite relative file/dir parameters so they stay valid when the solution moves to ``new_dir``."""
@@ -543,9 +552,9 @@ class Solution:
     def note_plugin_dirs(self, reg: NodeRegistry | None = None) -> None:
         """方案里用到的插件节点，它们所在的文件夹都记进 ``plugin_dirs``。
 
-        插件一旦加载就对整个软件生效（节点注册表是全局的）：在方案 A 里加载过，新建或另开的
-        方案 B 也能直接拖这些节点来用，但 B 自己并没有记这个文件夹。以前这样存下来的 B，
-        重开软件后会因为"未知的节点类型"根本打不开。存盘前补上，方案文件就是自足的。
+        插件一旦加载就对整个软件生效（节点注册表是全局的），方案自己并没有加载过哪个文件夹。
+        存盘前把用到的补上，方案文件就是自足的：命令行跑方案时靠它找到插件；界面里不靠它加载
+        （插件加载与否只由软件自己的名单决定），只在打开方案缺插件时拿它提示该加载哪个文件夹。
         """
         reg = reg or default_registry
         base = paths.base_dir()
@@ -569,9 +578,11 @@ class Solution:
         paths.set_base_dir(path.parent)
 
     @classmethod
-    def load(cls, path: str | Path, reg: NodeRegistry | None = None, bus: EventBus | None = None) -> "Solution":
+    def load(cls, path: str | Path, reg: NodeRegistry | None = None, bus: EventBus | None = None,
+             load_plugins: bool = True) -> "Solution":
         path = Path(path).resolve()
         paths.set_base_dir(path.parent)
-        sol = cls.from_dict(json.loads(path.read_text(encoding="utf-8")), reg, bus, base_dir=path.parent)
+        sol = cls.from_dict(json.loads(path.read_text(encoding="utf-8")), reg, bus, base_dir=path.parent,
+                            load_plugins=load_plugins)
         sol.path = path
         return sol

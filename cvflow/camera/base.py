@@ -56,6 +56,10 @@ class Camera(ABC):
         # 守着这台相机等硬触发的节点。记节点本身而不是 id：复制出来的流程，节点 id 可能相同
         self.listener: Any = None
         self._borrowed = False               # 是从守帧的相机手里借来的，取完这一帧要还
+        self._taken_from = ""                # 最近一次打开时，同一台实体相机是从哪个相机名手里接过来的
+        #: 最近一次取图是不是顺带把相机打开了：(打开用了多少毫秒, 从哪个相机名手里接过来)，没有就是 None。
+        #: 硬触发时这段时间里来的信号相机收不到，取不到图时报错要说清楚是这个原因
+        self.opened_in_grab: tuple[float, str] | None = None
         self._wanted = 0
         self._wanted_lock = threading.Lock()
 
@@ -70,6 +74,7 @@ class Camera(ABC):
         with _table_lock:
             lock = _device_locks.setdefault(key, threading.RLock())
         with lock:
+            self._taken_from = ""
             holder = _holders.get(key)
             if holder is not None and holder is not self and holder.is_open:
                 if self.only_if_free:
@@ -81,6 +86,7 @@ class Camera(ABC):
                 borrowed = holder.listener is not None
                 holder._hand_over(self.name)
                 self._borrowed = borrowed
+                self._taken_from = holder.name
             yield
             _holders[key] = self
 
@@ -164,13 +170,16 @@ class Camera(ABC):
 
     def grab(self, timeout_s: float = 2.0) -> Image | None:
         with self._lock:
+            self.opened_in_grab = None
             if not self.is_open:
                 # 开相机的时间算在这一次取图里（厂商 SDK 要一秒左右）。正常只有头一帧会碰上；
                 # 每一帧都碰上就是相机在被反复关开，要让人看得见
                 t0 = time.perf_counter()
                 self.ensure_open()
-                log.info("相机 %s：这次取图时相机还没打开，先打开用了 %.0f 毫秒", self.name,
-                         (time.perf_counter() - t0) * 1000)
+                ms = (time.perf_counter() - t0) * 1000
+                self.opened_in_grab = (ms, self._taken_from)
+                log.info("相机 %s：这次取图时相机还没打开，先打开用了 %.0f 毫秒%s", self.name, ms,
+                         f"（同一台相机，从相机名 {self._taken_from!r} 手里接过来）" if self._taken_from else "")
             data = self._grab_raw(timeout_s)
             if data is None:
                 return None

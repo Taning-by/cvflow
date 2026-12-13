@@ -505,7 +505,79 @@ def test_ui_editor_zoom_and_fit(win, app):
     assert view.transform().m11() <= 1.0
 
 
+def test_ui_editor_far_away_nodes_can_be_scrolled_into_view(win, app):
+    """节点摆在画布老边界 (-2000, -2000)～(4000, 4000) 外面：滚到头要能完整看到，不被滚动条挡住。"""
+    view = win.view
+    left, low = node_item(win, "灰度"), node_item(win, "孔")
+    left.node.position = [-4200.0, 0.0]
+    low.node.position = [0.0, 5200.0]
+    win._set_current_flow(win.current_flow); pump(app)          # 重新打开这个流程，和打开方案时一样
+    left, low = node_item(win, "灰度"), node_item(win, "孔")
+    view.set_zoom(0.5); pump(app)
+    h, v = view.horizontalScrollBar(), view.verticalScrollBar()
+
+    def visible():
+        return view.mapToScene(view.viewport().rect()).boundingRect()
+
+    v.setValue((v.minimum() + v.maximum()) // 2)
+    h.setValue(h.minimum()); pump(app)
+    r = left.sceneBoundingRect()
+    assert visible().left() < r.left() - 200                        # 最左边的节点左边还留着空
+    view.centerOn(r.center()); pump(app)
+    assert visible().contains(r)
+    v.setValue(v.maximum()); pump(app)
+    r = low.sceneBoundingRect()
+    assert visible().bottom() > r.bottom() + 200                    # 滚到最下面，节点下面还留着空
+    view.centerOn(r.center()); pump(app)
+    assert visible().contains(r)
+
+    # 拖到边上去：松手后画布跟着扩，视图不跳
+    view.centerOn(low.sceneBoundingRect().center()); pump(app)
+    bottom0, seen = win.scene.sceneRect().bottom(), visible().center()
+    center = view_pos(view, low.mapToScene(QPointF(80, 12)))
+    drag(app, view.viewport(), center, QPoint(center.x(), center.y() + 300))
+    assert low.node.position[1] > 5200 + 400
+    assert win.scene.sceneRect().bottom() > bottom0 + 400
+    moved = visible().center() - seen
+    assert abs(moved.x()) < 5 and abs(moved.y()) < 5
+    v.setValue(v.maximum()); pump(app)
+    assert visible().bottom() > low.sceneBoundingRect().bottom()
+    view.centerOn(low.sceneBoundingRect().center()); pump(app)
+    assert visible().contains(low.sceneBoundingRect())
+    QTest.keyClick(view, Qt.Key_F); pump(app)                       # 适配全部照样能用
+    assert view.transform().m11() <= 1.0
+
+
 # =============================================================== 参数面板
+def test_ui_params_outputs_status_shows_when_the_node_ran(win, app):
+    """「本次输出」的状态一栏：耗时后面跟着几点跑完的，每跑一次就变；别的支路在跑时不清空。"""
+    import re
+    from cvflow.core.engine import RunResult
+    win.act_run.trigger(); pump(app); win._apply_pending_result()
+    win.scene.select_node(node_by_name(win, "孔").id); pump(app)
+    win.param_panel.set_collapsed("本次输出", False)
+    win.scene.select_node(node_by_name(win, "灰度").id); pump(app)
+    win.scene.select_node(node_by_name(win, "孔").id); pump(app)
+
+    def status():
+        text = plain(param_widget(win.param_panel, "状态").text())
+        m = re.search(r"(\d\d:\d\d:\d\d\.\d{3})", text)
+        assert "OK" in text and " ms" in text and m, text
+        return m.group(1)
+
+    first = status()
+    assert first == time.strftime("%H:%M:%S", time.localtime(
+        win.runner.last_result.node_results[node_by_name(win, "孔").id].finished_at)) + first[8:]
+    assert "运行时刻" in param_widget(win.param_panel, "状态").toolTip()
+    pump(app, 20)
+    win.act_run.trigger(); pump(app); win._apply_pending_result()
+    second = status()
+    assert second != first
+    # 这一次跑的是别的支路，没有这个节点：面板上留着它上一次的结果和时刻
+    win._pending_result = RunResult(run_id=99, flow=win.current_flow); win._apply_pending_result()
+    assert status() == second
+
+
 def test_ui_params_edit_spinbox_combo_checkbox_rename(win, app):
     win.scene.select_node(node_by_name(win, "孔").id); pump(app)
     panel = win.param_panel
@@ -1493,27 +1565,13 @@ def test_ui_camera_dialog_search_add_by_ip_test_force_add(win, modal, monkeypatc
 
 
 # =============================================================== 插件
-def test_ui_plugins_load_folder_shows_in_palette(win, modal, tmp_path, app):
-    plug = tmp_path / "plugins"; plug.mkdir()
-    (plug / "my_node.py").write_text(
-        "from cvflow.core import Node, Port, DataType\n"
-        "class BBNode(Node):\n    type_id='bbtest.hello'; category='黑盒'; label='黑盒节点'\n"
-        "    outputs=[Port('v', DataType.INT)]\n    def process(self, ctx, inputs):\n        return {'v': 1}\n", encoding="utf-8")
-    modal.answers["getExistingDirectory"] = str(plug)
-    menu_action(win, "插件(&P)", "加载插件文件夹…").trigger(); pump(app)
-    tree = win.palette.tree
-    labels = [tree.topLevelItem(i).child(j).text(0) for i in range(tree.topLevelItemCount()) for j in range(tree.topLevelItem(i).childCount())]
-    assert "黑盒节点" in labels and str(plug) in win.solution.plugin_dirs
-    menu_action(win, "插件(&P)", "重新加载插件").trigger(); pump(app)
-    assert "插件" in win.statusBar().currentMessage()
-
-
-def _write_plugin(folder, type_id: str, label: str) -> None:
+def _write_plugin(folder, type_id: str, label: str, value: int = 1) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "node.py").write_text(
-        "from cvflow.core import Node, Port, DataType\n"
+        "from cvflow.core import Node, Param, Port, DataType\n"
         f"class N(Node):\n    type_id={type_id!r}; category='黑盒'; label={label!r}\n"
-        "    outputs=[Port('v', DataType.INT)]\n    def process(self, ctx, inputs):\n        return {'v': 1}\n",
+        "    outputs=[Port('v', DataType.INT)]\n    params=[Param('k', 1, 'int')]\n"
+        f"    def process(self, ctx, inputs):\n        return {{'v': {value}}}\n",
         encoding="utf-8")
 
 
@@ -1523,8 +1581,44 @@ def _palette_labels(win) -> list[str]:
             for i in range(tree.topLevelItemCount()) for j in range(tree.topLevelItem(i).childCount())]
 
 
-def test_ui_plugins_folder_is_still_loaded_after_restart(win, modal, settings, tmp_path, app):
-    """加载过的插件文件夹由软件自己记住：关掉重开，不保存方案、换一个方案，节点库里都还有它。"""
+#: 示例方案 demo_holes 用着这里的节点：夹具打开它时会问要不要加载，测试里答"是"，它就进了启动名单
+EXAMPLE_PLUGINS = str((ROOT / "examples" / "plugins").resolve())
+
+
+def _startup_menu(win, app) -> list[tuple[str, bool]]:
+    """「启动时自动加载的文件夹」里列的文件夹和勾没勾（不算 examples/plugins）。"""
+    sub = menu_action(win, "插件(&P)", "启动时自动加载的文件夹").menu()
+    sub.aboutToShow.emit(); pump(app)
+    return [(a.text(), a.isChecked()) for a in sub.actions() if a.isCheckable() and a.text() != EXAMPLE_PLUGINS]
+
+
+def _toggle_startup_folder(win, app, text: str) -> None:
+    sub = menu_action(win, "插件(&P)", "启动时自动加载的文件夹").menu()
+    sub.aboutToShow.emit(); pump(app)
+    next(a for a in sub.actions() if a.text() == text).trigger(); pump(app)
+
+
+def test_ui_plugins_load_folder_shows_in_palette(win, modal, tmp_path, app):
+    """加载插件文件夹只动软件：节点库里有了、启动名单里勾上了，方案文件不跟着变、也不算改过方案。"""
+    from cvflow.core import registry
+    plug = tmp_path / "plugins"
+    _write_plugin(plug, "bbtest.hello", "黑盒节点")
+    before = list(win.solution.plugin_dirs)
+    modal.answers["getExistingDirectory"] = str(plug)
+    try:
+        menu_action(win, "插件(&P)", "加载插件文件夹…").trigger(); pump(app)
+        assert "黑盒节点" in _palette_labels(win)
+        assert win.solution.plugin_dirs == before and not win._dirty
+        assert _startup_menu(win, app) == [(str(plug.resolve()), True)]
+        menu_action(win, "插件(&P)", "重新加载插件").trigger(); pump(app)
+        assert "插件" in win.statusBar().currentMessage() and "黑盒节点" in _palette_labels(win)
+    finally:
+        registry.unload_plugin_dir(plug)
+
+
+def test_ui_plugins_unchecked_folder_is_dropped_by_reload(win, modal, settings, tmp_path, app):
+    """加载过的文件夹软件自己记住，重开、换方案都在；取消勾选后点「重新加载插件」：节点库里没了，
+    名单里也没了，以后启动也不加载——就像从来没加载过。"""
     from cvflow.core import registry
     from cvflow.ui.main_window import MainWindow
     plug = tmp_path / "remembered"
@@ -1534,29 +1628,146 @@ def test_ui_plugins_folder_is_still_loaded_after_restart(win, modal, settings, t
     assert "记住的节点" in _palette_labels(win)
     win._dirty = False                                   # 用户没有保存方案就关了软件
     win.close(); pump(app)
-    registry.unregister("bbtest.remembered")             # 新进程的注册表里没有它
+    registry.unload_plugin_dir(plug)                     # 新进程的注册表里没有它
     again = MainWindow(str(DEMO))                        # 重开，而且开的是另一个方案
+    folder = str(plug.resolve())
     try:
         pump(app)
         assert registry.has("bbtest.remembered") and "记住的节点" in _palette_labels(again)
         assert str(plug) not in again.solution.plugin_dirs          # 不是靠方案文件记的
-        # 插件菜单里看得到这个文件夹；取消勾选后，下次启动不再加载
-        sub = menu_action(again, "插件(&P)", "启动时自动加载的文件夹").menu()
-        sub.aboutToShow.emit(); pump(app)
-        assert [a.text() for a in sub.actions()] == [str(plug.resolve())]
-        sub.actions()[0].trigger(); pump(app)
-        assert "下次启动不再自动加载" in again.statusBar().currentMessage()
-        sub.aboutToShow.emit(); pump(app)
-        assert [a.text() for a in sub.actions()] == ["（无）"]
+        assert _startup_menu(again, app) == [(folder, True)]
+        # 取消勾选：还列着（不勾），这次运行里节点还能用，启动名单里已经去掉了
+        _toggle_startup_folder(again, app, folder)
+        assert _startup_menu(again, app) == [(folder, False)]
+        assert registry.has("bbtest.remembered")
+        assert folder not in (QSettings().value("plugin_dirs") or [])
+        # 重新加载：卸掉、从名单里去掉
+        menu_action(again, "插件(&P)", "重新加载插件").trigger(); pump(app)
+        assert not registry.has("bbtest.remembered") and "记住的节点" not in _palette_labels(again)
+        assert "去掉了 1 个插件文件夹" in again.statusBar().currentMessage()
+        assert _startup_menu(again, app) == []
     finally:
         again._dirty = False
         again.close(); pump(app)
-        registry.unregister("bbtest.remembered")
+        registry.unload_plugin_dir(plug)
     third = MainWindow(str(DEMO))
     try:
         assert not registry.has("bbtest.remembered")
+        assert _startup_menu(third, app) == []
     finally:
         third.close(); pump(app)
+
+
+def test_ui_plugins_unchecked_folder_is_not_loaded_at_next_start(win, modal, settings, tmp_path, app):
+    """取消勾选后没点重新加载就关了软件：下次启动同样不加载；勾回去则照常加载。"""
+    from cvflow.core import registry
+    from cvflow.ui.main_window import MainWindow
+    a, b = tmp_path / "a", tmp_path / "b"
+    _write_plugin(a, "bbtest.a", "A 节点")
+    _write_plugin(b, "bbtest.b", "B 节点")
+    for d in (a, b):
+        modal.answers["getExistingDirectory"] = str(d)
+        menu_action(win, "插件(&P)", "加载插件文件夹…").trigger(); pump(app)
+    for d in (a, b):
+        _toggle_startup_folder(win, app, str(d.resolve()))           # 两个都取消……
+    _toggle_startup_folder(win, app, str(b.resolve()))               # ……b 又勾回去
+    assert _startup_menu(win, app) == [(str(a.resolve()), False), (str(b.resolve()), True)]
+    win._dirty = False
+    win.close(); pump(app)
+    registry.unload_plugin_dir(a)
+    registry.unload_plugin_dir(b)
+    again = MainWindow(str(DEMO))
+    try:
+        assert not registry.has("bbtest.a") and registry.has("bbtest.b")
+        assert _startup_menu(again, app) == [(str(b.resolve()), True)]
+    finally:
+        again.close(); pump(app)
+        registry.unload_plugin_dir(b)
+
+
+def test_ui_plugins_reload_puts_new_code_into_nodes_on_the_canvas(win, modal, tmp_path, app):
+    """改了插件代码点「重新加载插件」：流程里已有的节点也换成新代码，参数、连线都留着。"""
+    from cvflow.core import registry
+    plug = tmp_path / "live"
+    _write_plugin(plug, "bbtest.live", "活节点", value=1)
+    modal.answers["getExistingDirectory"] = str(plug)
+    menu_action(win, "插件(&P)", "加载插件文件夹…").trigger(); pump(app)
+    try:
+        g = win.graph
+        node = win.scene.add_node("bbtest.live", QPointF(0, 0))
+        node.set("k", 7)
+        expr = win.scene.add_node("logic.expression", QPointF(300, 0))
+        expr.set("expression", "a")
+        g.add_link(node.id, "v", expr.id, "a")
+        win.scene.set_graph(g)
+        win.scene.select_node(node.id); pump(app)
+        win._dirty = False
+        _write_plugin(plug, "bbtest.live", "活节点", value=42)       # 改代码
+        menu_action(win, "插件(&P)", "重新加载插件").trigger(); pump(app)
+        fresh = g.nodes[node.id]
+        assert fresh is not node and type(fresh) is registry.get("bbtest.live")
+        assert fresh.get("k") == 7 and fresh.name == node.name and fresh.position == node.position
+        assert any(l.src_node == node.id and l.dst_node == expr.id for l in g.links)
+        assert win.scene.node_items[node.id].node is fresh
+        assert win.selected_node == node.id and "换成新代码" in win.statusBar().currentMessage()
+        assert not win._dirty                                         # 方案内容没变
+        assert win.runner.run_once().node(expr.name).outputs["value"] == 42
+    finally:
+        registry.unload_plugin_dir(plug)
+
+
+def test_ui_plugins_reload_asks_before_removing_nodes_whose_plugin_is_gone(win, modal, tmp_path, app):
+    """取消勾选的文件夹里的节点正用在流程里：重新加载前先问；不同意什么都不动，同意才删节点。"""
+    from cvflow.core import registry
+    from PySide6.QtWidgets import QMessageBox
+    plug = tmp_path / "used"
+    _write_plugin(plug, "bbtest.used", "在用的节点")
+    modal.answers["getExistingDirectory"] = str(plug)
+    menu_action(win, "插件(&P)", "加载插件文件夹…").trigger(); pump(app)
+    folder = str(plug.resolve())
+    try:
+        g = win.graph
+        node = win.scene.add_node("bbtest.used", QPointF(0, 0))
+        win._dirty = False
+        _toggle_startup_folder(win, app, folder)
+        modal.answers["question"] = QMessageBox.No
+        menu_action(win, "插件(&P)", "重新加载插件").trigger(); pump(app)
+        assert any(node.name in t for t in modal.texts("question"))
+        assert registry.has("bbtest.used") and g.nodes.get(node.id) is node and node.id in win.scene.node_items
+        assert not win._dirty
+        assert _startup_menu(win, app) == [(folder, False)]           # 还是取消勾选的样子，等下次再重新加载
+        modal.answers["question"] = QMessageBox.Yes
+        menu_action(win, "插件(&P)", "重新加载插件").trigger(); pump(app)
+        assert not registry.has("bbtest.used")
+        assert node.id not in g.nodes and node.id not in win.scene.node_items and win._dirty
+        assert _startup_menu(win, app) == []
+    finally:
+        registry.unload_plugin_dir(plug)
+
+
+def test_ui_plugins_opening_a_solution_does_not_load_its_plugins_silently(win, modal, tmp_path, app):
+    """方案文件里记着插件文件夹，但软件没加载它：打开时不偷偷加载，先问；同意才加载进软件（记进启动名单）。"""
+    from cvflow.core import Solution, registry
+    from PySide6.QtWidgets import QMessageBox
+    plug = tmp_path / "theirs"
+    _write_plugin(plug, "bbtest.theirs", "方案里的节点")
+    registry.load_plugin_dir(plug)
+    sol = Solution("uses")
+    sol.add_flow(name="main").add_node(registry.create("bbtest.theirs"))
+    path = tmp_path / "uses.json"
+    sol.save(path)                                       # 方案里记下了插件文件夹
+    registry.unload_plugin_dir(plug)
+    try:
+        modal.answers["question"] = QMessageBox.No
+        win.open_solution(str(path)); pump(app)
+        assert any(str(plug.resolve()) in t for t in modal.texts("question"))
+        assert not registry.has("bbtest.theirs") and win.solution.path != path.resolve()
+        modal.answers["question"] = QMessageBox.Yes
+        win.open_solution(str(path)); pump(app)
+        assert registry.has("bbtest.theirs") and win.solution.path == path.resolve()
+        assert _startup_menu(win, app) == [(str(plug.resolve()), True)]
+    finally:
+        registry.unload_plugin_dir(plug)
 
 
 def test_ui_startup_gives_an_empty_solution_when_the_last_one_cannot_open(app, settings, modal, tmp_path):

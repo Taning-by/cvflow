@@ -1,7 +1,7 @@
 """Graphics scene bound to a Graph: keeps items and the model in sync."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPen
 from ..theme import C
 from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsScene
@@ -22,6 +22,11 @@ class NodeScene(QGraphicsScene):
     graph_changed = Signal()
     message = Signal(str)
 
+    #: 画布至少这么大；节点摆到外面去时跟着扩（见 ``fit_scene_rect``）
+    BASE_RECT = QRectF(-2000, -2000, 6000, 6000)
+    #: 最外面的节点再往外留这么多空白，滚到头时它能完整露出来，旁边还有地方放新节点
+    MARGIN = 800
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         # 由主窗口指向 FlowRunner.branch_busy：节点上的触发图标据此显示"正在触发"
@@ -32,7 +37,7 @@ class NodeScene(QGraphicsScene):
         self._temp: QGraphicsPathItem | None = None
         self._temp_src: PortItem | None = None
         self._locked = False
-        self.setSceneRect(-2000, -2000, 6000, 6000)
+        self.setSceneRect(self.BASE_RECT)
         self.setBackgroundBrush(QColor(C["canvas"]))
         self.selectionChanged.connect(self._on_selection)
 
@@ -67,7 +72,30 @@ class NodeScene(QGraphicsScene):
         for link in graph.links:
             self._add_link_item(link)
         self.blockSignals(False)
+        self.fit_scene_rect()
         self.node_selected.emit(None)
+
+    def fit_scene_rect(self) -> None:
+        """画布范围＝固定的底子 ∪ 全部节点和连线外扩一圈空白。
+
+        以前画布固定是 (-2000, -2000) 到 (4000, 4000)，节点一旦摆到外面（流程大了、往边上拖），
+        视图滚到头也看不到它，摆在边上的节点还会被滚动条挡住一截。现在节点放进来、拖完、
+        删掉、换流程时都重算一次；节点收回来以后画布也跟着缩回去，但不小于底子。
+        """
+        items = self.itemsBoundingRect()
+        rect = QRectF(self.BASE_RECT)
+        if not items.isEmpty():
+            m = self.MARGIN
+            rect = rect.united(items.adjusted(-m, -m, m, m))
+        if rect == self.sceneRect():
+            return
+        # 画布往左 / 往上扩时，视图要停在原来看的地方，不能跟着跳
+        keep = [(v, v.mapToScene(v.viewport().rect().center())) for v in self.views()]
+        self.setSceneRect(rect)
+        for v, center in keep:
+            interacting = getattr(v, "is_interacting", None)
+            if not (callable(interacting) and interacting()):
+                v.centerOn(center)
 
     def set_locked(self, locked: bool) -> None:
         self._locked = locked
@@ -125,6 +153,7 @@ class NodeScene(QGraphicsScene):
         """把一个已经准备好的节点放进流程和场景，并选中它。"""
         self.graph.add_node(node)
         it = self._add_item(node)
+        self.fit_scene_rect()
         self.clearSelection()
         it.setSelected(True)
         self.graph_changed.emit()
@@ -151,6 +180,7 @@ class NodeScene(QGraphicsScene):
                 self.node_items.pop(nid, None)
                 changed = True
         if changed:
+            self.fit_scene_rect()
             self.graph_changed.emit()
             self.node_selected.emit(None)
 
@@ -191,6 +221,7 @@ class NodeScene(QGraphicsScene):
             if node_id in (li.link.src_node, li.link.dst_node):
                 self._drop_link_item(lid)
                 self._add_link_item(li.link)
+        self.fit_scene_rect()                  # 端口变多，节点变高了
         if stale:
             self.graph_changed.emit()
         return len(stale)
