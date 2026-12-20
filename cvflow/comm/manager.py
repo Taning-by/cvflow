@@ -435,6 +435,11 @@ class CommManager:
         self._lock = threading.RLock()
         self._bg: threading.Thread | None = None
         self._bg_stop = threading.Event()
+        # 启动时没连上、自己又没有重连线程的设备（见 _retry_loop）：设备 id → 上次的原因
+        self._retry: dict[str, str] = {}
+        self._retry_thread: threading.Thread | None = None
+        self._retry_stop = threading.Event()
+        self._connect_lock = threading.RLock()          # 后台重试和手动连接 / 断开 / 改配置不能同时动一台设备
         self.bus.subscribe(events.RUN_FINISHED, self._on_run_finished)
         # 调试日志：收到的报文在 _on_rx 里记（那里才知道解析结果），其余方向订阅事件
         self._log_subs = {events.COMM_SENT: self._log_sent, events.COMM_ERROR: self._log_error,
@@ -531,7 +536,7 @@ class CommManager:
             raise CommError(f"没有设备 {ref!r}")
         was_connected = dev.connected
         new_name = self._unique_name(name if name is not None else dev.name, exclude=dev.id)
-        with self._lock:
+        with self._connect_lock, self._lock:
             dev.disconnect()
             self.devices.pop(dev.name, None)
             fresh = DEVICE_KINDS[dev.kind](
@@ -607,10 +612,12 @@ class CommManager:
         dev = self.resolve(ref)
         if dev is None:
             return
-        with self._lock:
-            self.devices.pop(dev.name, None)
-            self.by_id.pop(dev.id, None)
-        dev.disconnect()
+        with self._connect_lock:
+            self._retry.pop(dev.id, None)
+            with self._lock:
+                self.devices.pop(dev.name, None)
+                self.by_id.pop(dev.id, None)
+            dev.disconnect()
 
     def references(self, ref: str) -> list[str]:
         """这台设备被谁引用了。删除前给用户看**具体位置**，而不是一句"仍被使用"。"""
@@ -654,7 +661,9 @@ class CommManager:
         if not dev.enabled:
             return False, f"{dev.name} 已禁用"
         try:
-            dev.open()
+            with self._connect_lock:
+                dev.open()
+                self._retry.pop(dev.id, None)
             return True, f"{dev.name} 正在连接"
         except Exception as e:
             dev._error(str(e))
@@ -663,11 +672,14 @@ class CommManager:
     def disconnect(self, ref: str) -> None:
         dev = self.resolve(ref)
         if dev is not None:
-            dev.close()           # 手动断开：之后不再自动重连
+            with self._connect_lock:
+                self._retry.pop(dev.id, None)
+                dev.close()       # 手动断开：之后不再自动重连
 
     def connect_all(self) -> list[str]:
         """连接所有**启用且配置了自动连接**的设备，并启动后台维护线程。"""
         errors = []
+        self._stop_retry()
         for dev in list(self.devices.values()):
             if not dev.enabled:
                 continue
@@ -681,10 +693,14 @@ class CommManager:
                 errors.append(f"{dev.name}: {e}")
                 log.error("连接 %s 失败：%s", dev.name, e)
                 self.log.add("err", dev.name, "", note=f"连接失败：{e}")
+                if dev.auto_reconnect:
+                    self._retry[dev.id] = str(e)
         self._start_background()
+        self._start_retry()
         return errors
 
     def disconnect_all(self) -> None:
+        self._stop_retry()
         self._stop_background()
         for hs in self.handshakes:
             try:
@@ -705,6 +721,59 @@ class CommManager:
             return dev.test_connection()
         except Exception as e:
             return False, f"{dev.name}：{e}"
+
+    # ================================================== 启动时没连上的设备
+    def _start_retry(self) -> None:
+        if not self._retry:
+            return
+        self._retry_stop = threading.Event()
+        self._retry_thread = threading.Thread(target=self._retry_loop, args=(self._retry_stop,),
+                                              name="comm-retry", daemon=True)
+        self._retry_thread.start()
+
+    def _stop_retry(self) -> None:
+        self._retry_stop.set()
+        if self._retry_thread is not None:
+            self._retry_thread.join(2.0)
+            self._retry_thread = None
+        self._retry.clear()
+
+    def _retry_loop(self, stop: threading.Event) -> None:
+        """按各自的重连间隔再连那些启动时没连上的设备，全连上就结束。
+
+        客户端类设备有自己的重连线程；服务端、UDP、串口是在 ``connect()`` 里当场监听 / 打开的，
+        失败了没有人再试。开机自动运行时网卡、串口常常比软件晚就绪，只试一次就一直连不上了。
+        单独一条线程：打开串口可能卡几秒，不能拖住后台维护里的心跳和握手。
+        """
+        due = {i: time.monotonic() + d.reconnect_interval
+               for i in list(self._retry) if (d := self.by_id.get(i)) is not None}
+        while self._retry and not stop.wait(0.05):
+            for dev_id in list(self._retry):
+                if time.monotonic() < due.get(dev_id, 0.0):
+                    continue
+                with self._connect_lock:
+                    if stop.is_set():
+                        return
+                    dev = self.by_id.get(dev_id)
+                    if dev_id not in self._retry:
+                        continue                         # 刚被手动连接 / 断开 / 删掉
+                    if dev is None or not dev.enabled or not dev.auto_reconnect or dev.connected:
+                        self._retry.pop(dev_id, None)
+                        continue
+                    try:
+                        dev.connect()
+                    except Exception as e:
+                        if stop.is_set():
+                            return
+                        if str(e) != self._retry.get(dev_id):  # 同一个原因只报一次，不刷屏
+                            self._retry[dev_id] = str(e)
+                            dev._error(f"连接失败：{e}")
+                        due[dev_id] = time.monotonic() + dev.reconnect_interval
+                        continue
+                    if stop.is_set():                    # 打开的这会儿已经要求全部断开了
+                        dev.disconnect()
+                        return
+                    self._retry.pop(dev_id, None)
 
     # ================================================== 后台维护
     def _start_background(self) -> None:

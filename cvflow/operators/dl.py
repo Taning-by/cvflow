@@ -1209,7 +1209,8 @@ SCRIPT_MAX_PORTS = 16           # 脚本节点 in/out 端口的上限，再多�
 _SCRIPT_TEMPLATE = '''"""自定义节点代码。可用对象：np, cv2, Image, Overlay, Rect, Point, Line, Circle。
 调试：print(...) 和 log.info / log.warning / log.error(...) 的输出都在日志面板里，带节点名。
 
-def setup(state): 可选，流程启动时执行一次。
+模块顶层的代码和 setup(state)（可选）：进入运行模式、手动运行一次、试运行、应用代码后执行一次，
+   运行模式下的连续触发不重复执行。标定文件之类在这里读；顶层的全局变量会重置，要留住的数据放 state。
 def process(ctx, inputs, params, state) -> dict: 每张图执行一次。
    inputs: {"image": Image|None, "in1".."inN": 任意，未连接为 None}
    返回 {"image": Image, "out1".."outM": 任意}，没返回的输出为 None
@@ -1310,6 +1311,8 @@ class PythonScript(Node):
         super().__init__(*a, **k)
         self._ns: dict | None = None
         self._compiled_src = None
+        self._stale = False                              # 要求重新加载（见 reload）
+        self._ns_lock = threading.Lock()                 # 几条支路可能同时跑到这个节点
         self._warned_extra: frozenset[str] = frozenset()
         #: 最近一次出错的位置（成功运行一次就清掉）。脚本编辑区用它标红出错行
         self.script_error: ScriptErrorInfo | None = None
@@ -1335,9 +1338,16 @@ class PythonScript(Node):
         """堆栈里脚本的"文件名"。带节点 id，两个同名节点的报错也分得清。"""
         return f"<script:{self.id}>"
 
-    def _namespace(self):
+    def _namespace(self) -> dict:
+        """脚本的全局变量表。代码改过、或者要求重新加载时，把模块顶层和 ``setup(state)`` 再执行一遍。"""
+        with self._ns_lock:
+            return self._load_namespace()
+
+    def _load_namespace(self) -> dict:
         src = self.get("code")
-        if self._ns is None or self._compiled_src != src:
+        if self._stale or self._compiled_src != src:
+            # 先清标记再执行：执行到一半又要求重新加载的，下一次还会再来；执行失败的下一次也会重试
+            self._stale, self._compiled_src = False, None
             from ..core.types import Circle, Line, Point
             fname = self.script_filename
             # 登记进 linecache：堆栈里才显示得出出错的那一行源码（mtime=None，checkcache 不会清掉它）
@@ -1378,10 +1388,13 @@ class PythonScript(Node):
 
     def on_param_changed(self, name, value):
         if name == "code":
-            self._ns = None
+            self._stale = True
             self.script_error = None
         elif name in ("input_count", "output_count"):
             self._rebuild_ports()
+
+    def reload(self):
+        self._stale = True
 
     def setup(self, ctx=None):
         self._namespace()

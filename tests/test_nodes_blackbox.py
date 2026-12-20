@@ -653,6 +653,114 @@ def test_engine_run_node_reuses_upstream_outputs_of_the_last_run():
     assert skipped.status == NodeStatus.SKIPPED and "无结果" in skipped.error
 
 
+def _calib_script(path, where: str) -> str:
+    """读标定文件的脚本：在模块顶层读，或者在 setup(state) 里读。runs 数顶层 / setup 执行了几次。"""
+    head = (f"import json, os\nPATH = {str(path)!r}\n"
+            "def load():\n    print('load')\n    return json.load(open(PATH)) if os.path.exists(PATH) else None\n")
+    if where == "top":
+        return head + "K = load()\ndef process(ctx, inputs, params, state):\n    return {'out1': K}\n"
+    return head + ("def setup(state):\n    state['K'] = load()\n"
+                   "def process(ctx, inputs, params, state):\n    return {'out1': state['K']}\n")
+
+
+@pytest.mark.parametrize("where", ["top", "setup"])
+def test_script_rereads_files_on_trial_run_and_run_mode_but_not_on_every_trigger(tmp_path, caplog, where):
+    """标定文件后来才生成 / 重新标定过：试运行、进入运行模式都要读到新的；连续触发不重复读。"""
+    from cvflow.core import FlowRunner, Graph
+    f = tmp_path / "calib.json"
+    g = Graph("calib")
+    node = g.add_node(reg.create("script.python", values={"code": _calib_script(f, where)}))
+    r = FlowRunner(g)
+    out = lambda res: res.node_results[node.id].outputs["out1"]                      # noqa: E731
+    loads = lambda: sum(m.getMessage().endswith("] load") for m in caplog.records)   # noqa: E731
+    with caplog.at_level("INFO", logger="cvflow.script"):
+        assert out(r.run_once()) is None and loads() == 1
+        f.write_text("1")
+        assert out(r.run_once()) is None and loads() == 1           # 自动 / 连续运行：不重新读
+        assert r.engine.run_node(node.id, None).outputs["out1"] == 1 and loads() == 2
+        f.write_text("2")
+        try:
+            assert r.start() == [] and loads() == 3                 # 启动时就读好，不等第一个触发
+            assert [out(r.trigger(wait=True, timeout=5)) for _ in range(3)] == [2, 2, 2] and loads() == 3
+            f.write_text("3")
+            assert out(r.trigger(wait=True, timeout=5)) == 2 and loads() == 3
+        finally:
+            r.stop()
+        try:
+            assert r.start() == [] and loads() == 4                 # 退出再进入运行模式
+            assert out(r.trigger(wait=True, timeout=5)) == 3 and loads() == 4
+        finally:
+            r.stop()
+
+
+def test_script_reload_keeps_state_and_reports_a_missing_file_at_start(tmp_path):
+    from cvflow.core import FlowRunner, Graph
+    f = tmp_path / "calib.json"
+    f.write_text("1")
+    code = (f"K = open({str(f)!r}).read()\n"
+            "def process(ctx, inputs, params, state):\n"
+            "    state['n'] = state.get('n', 0) + 1\n    return {'out1': K, 'out2': state['n']}\n")
+    g = Graph("calib")
+    node = g.add_node(reg.create("script.python", values={"code": code}))
+    r = FlowRunner(g)
+    r.run_once()
+    r.engine.reload_nodes()
+    assert r.run_once().node_results[node.id].outputs["out2"] == 2          # state 里的数据留着
+    f.unlink()
+    try:
+        errors = r.start()
+        assert len(errors) == 1 and "FileNotFoundError" in errors[0]        # 不能拿旧标定接着跑
+        assert r.trigger(wait=True, timeout=5).node_results[node.id].status == NodeStatus.ERROR
+        f.write_text("5")
+        assert r.trigger(wait=True, timeout=5).node_results[node.id].outputs["out1"] == "5"   # 文件有了就恢复
+    finally:
+        r.stop()
+
+
+def test_script_reload_skips_disabled_nodes_and_nodes_outside_the_branch():
+    from cvflow.core import Graph
+    from cvflow.core.engine import Engine
+    g = Graph("reload")
+    a, b, c = (g.add_node(reg.create("script.python", name=n)) for n in "abc")
+    other = g.add_node(reg.create("logic.get_variable"))
+    c.set_enabled(False)
+    eng = Engine(g)
+    assert eng.reload_nodes() == [a, b]
+    assert eng.reload_nodes({b.id, c.id, other.id}) == [b]
+
+
+def test_script_reload_while_branches_run_concurrently():
+    """几条支路同时跑到同一个脚本节点、同时又在要求重新加载：不能拿到空的或执行了一半的脚本。"""
+    import threading
+    node = reg.create("script.python", values={
+        "code": "import time\nA = 1\ntime.sleep(0.001)\nB = 2\n"
+                "def process(ctx, inputs, params, state):\n    return {'out1': A + B}\n"})
+    bad = []
+
+    def work():
+        for _ in range(60):
+            node.reload()
+            try:
+                if node.process(None, {}) != {"out1": 3}:
+                    bad.append("wrong output")
+            except Exception as e:                       # noqa: BLE001
+                bad.append(repr(e))
+    threads = [threading.Thread(target=work) for _ in range(6)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert bad == []
+
+
+def test_script_reload_requested_during_loading_is_not_lost():
+    """正在加载时又要求重新加载（这次读到的可能还是旧文件）：下一次执行要再来一遍。"""
+    node = reg.create("script.python", values={
+        "code": "def setup(state):\n    state['loads'] = state.get('loads', 0) + 1\n"
+                "    hook = state.pop('hook', None)\n    hook and hook()\n"
+                "def process(ctx, inputs, params, state):\n    return {'out1': state['loads']}\n"})
+    node.state["hook"] = node.reload
+    assert [node.process(None, {})["out1"] for _ in range(3)] == [1, 2, 2]
+
+
 # =============================================================== Logic
 @pytest.mark.parametrize("op,value,params,expected", [
     ("in_range", 5, {"low": 0, "high": 10}, True), ("in_range", 11, {"low": 0, "high": 10}, False),

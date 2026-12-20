@@ -838,6 +838,42 @@ def test_ui_script_double_click_on_the_node_opens_the_editor(win, app):
     assert win.code_pane.isHidden()
 
 
+def test_ui_script_rereads_files_without_editing_the_code(win, app, tmp_path):
+    """标定文件更新后不用改代码：F5、试运行、触发图标、进入运行模式都读到新的；自动 / 连续运行不重读。"""
+    f = tmp_path / "calib.json"
+    f.write_text("0")
+    node = add_script_node(win, app, f"K = int(open({str(f)!r}).read())\n"
+                                     "def process(ctx, inputs, params, state):\n    return {'out1': K}\n")
+    win.open_code_editor(node.id); pump(app)
+
+    def out():
+        return win.runner.last_result.node_results[node.id].outputs["out1"]
+
+    win.act_run.trigger(); pump(app)
+    assert out() == 0
+    f.write_text("1")
+    win.run_once(); pump(app)                                # 自动运行、连续运行走的就是它
+    assert out() == 0
+    win.act_run.trigger(); pump(app)
+    assert out() == 1
+    f.write_text("2")
+    win.btn_code_trial.click(); pump(app)
+    win.run_once(); pump(app)
+    assert out() == 2
+    f.write_text("3")
+    win._on_trigger_requested(node.id); pump(app)            # 没有分路的流程：触发图标等于整条流程跑一次
+    assert out() == 3
+    f.write_text("4")
+    win.toggle_run_mode(True); wait_mode(win, app)
+    win.runner.trigger(wait=True, timeout=10)
+    assert out() == 4
+    f.write_text("5")
+    win.act_run.trigger(); pump(app)
+    win.runner.trigger(wait=True, timeout=10)
+    assert out() == 4                                        # 运行模式里的触发不重新读
+    win.toggle_run_mode(False); wait_mode(win, app)
+
+
 def test_ui_script_maximise_and_restore(win, app):
     """脚本区可以独占中央，再点一次回到原比例（和图像/流程的最大化是同一套行为）。"""
     node = add_script_node(win, app)

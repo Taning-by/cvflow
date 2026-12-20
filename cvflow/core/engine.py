@@ -262,6 +262,18 @@ class Engine:
                 log.error("%s%s", msg, _details(e), exc_info=not _is_ours(e))
         return errors
 
+    def reload_nodes(self, only: set[str] | None = None) -> list[Node]:
+        """让节点把一次性加载的东西（脚本里读的标定文件之类）重新加载一遍，返回涉及到的节点。
+
+        只是作废旧的，真正加载在随后的 ``setup`` / ``process`` 里。``only`` 给定时只管这些节点。
+        连续触发不该调它：每来一个触发都重新读一遍文件会拖慢节拍。
+        """
+        nodes = [n for nid, n in self.graph.nodes.items()
+                 if (only is None or nid in only) and n.enabled and type(n).reload is not Node.reload]
+        for node in nodes:
+            node.reload()
+        return nodes
+
     def teardown_nodes(self) -> None:
         for node in self.graph.nodes.values():
             if node._is_setup:
@@ -472,6 +484,7 @@ class Engine:
 
         脚本"试运行"用：改完代码不必重新触发相机、跑整条流程，拿上一帧的输入单独重跑这一个节点。
         不发事件、不改 ``last_result``、不碰下游，节点的界面状态也不动——只是看看它这次会算出什么。
+        脚本会从头执行一遍（重新读文件），不沿用上一次加载的结果。
         节点自己的副作用（``state``、写全局变量）照常发生。
         """
         node = self.graph.nodes[node_id]
@@ -480,6 +493,7 @@ class Engine:
             ctx = RunContext(0, self.graph, self.variables, trigger, None)
             if previous is not None:
                 ctx.results = dict(previous.node_results)
+            self.reload_nodes({node_id})
             if not node._is_setup:
                 try:
                     node.setup()

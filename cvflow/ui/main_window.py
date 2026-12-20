@@ -24,6 +24,7 @@ from ..core.node import Node, NodeStatus
 from ..core.engine import RunResult, align_overlays
 from ..core.events import EventBus
 from ..core.types import Image, Overlay, Rect
+from .autostart import AutoStart, AutoStartDialog
 from .bridge import EventBridge
 from .camera_dialog import CameraDialog
 from .code_editor import CodeEditor
@@ -77,6 +78,7 @@ class MainWindow(QMainWindow):
         self.run_mode = False
         self._mode_thread: threading.Thread | None = None   # 后台进出运行模式的线程（见 toggle_run_mode）
         self._mode_gen = 0
+        self._quiet_gen = -1                 # 哪一次切换是启动时自动运行发起的（有问题只写日志，不弹窗）
         self._dirty = False
         self._pending_result: RunResult | None = None
         self._center_sizes: list[int] = []
@@ -787,7 +789,7 @@ class MainWindow(QMainWindow):
         tb.addSeparator()
 
         # 执行操作：单次 / 连续 / 运行模式，位置固定，按钮宽度固定，状态变化不会让它们移位
-        self.act_run = QAction(make_icon("play", "#FFFFFF"), tr("Run once"), self, shortcut="F5", triggered=self.run_once)
+        self.act_run = QAction(make_icon("play", "#FFFFFF"), tr("Run once"), self, shortcut="F5", triggered=self._run_manually)
         self.act_run.setToolTip(tr("Run the current flow once (F5)"))
         tb.addAction(self.act_run)
         run_btn = tb.widgetForAction(self.act_run)
@@ -891,6 +893,8 @@ class MainWindow(QMainWindow):
         fl.addAction(self.act_run)
         fl.addAction(self.act_run_mode)
         fl.addAction(QAction(tr("Validate flow"), self, triggered=self._validate))
+        fl.addSeparator()
+        fl.addAction(QAction("启动时自动运行…", self, triggered=self._autostart_dialog))
         v = m.addMenu(tr("&View"))
         for d in (self.dock_palette, self.dock_params, self.dock_bottom):
             act = d.toggleViewAction()
@@ -928,6 +932,32 @@ class MainWindow(QMainWindow):
             self, "CVFlow", tr("CVFlow – open, flow-based industrial vision platform.\n\n"
                                "Nodes are Python plugins; flows talk to PLCs over TCP/UDP/serial/Modbus."))))
 
+
+    # ------------------------------------------------------------------ 启动时自动运行
+    def _autostart_dialog(self) -> None:
+        current = str(self.solution.path) if self.solution and self.solution.path else ""
+        AutoStartDialog(self, AutoStart.load(), current).exec()
+
+    def begin_autostart(self, cfg: AutoStart) -> bool:
+        """软件启动后按设置自动进入运行模式，返回有没有开始。由 ``app.main`` 调用。
+
+        现场没有人点「确定」，所以进入运行模式时的问题只写日志、不弹窗。
+        """
+        if not cfg.enabled or self.run_mode or self.mode_switching:
+            return False
+        if self.solution is None or not cfg.matches(self.solution.path):
+            return False                            # 打开的是别的方案，或者设置的方案没打开成功
+        if cfg.continuous:
+            if cfg.flow in self.solution.flows:
+                self._set_current_flow(cfg.flow)    # 连续运行只对当前流程起作用
+                self.interval.setValue(cfg.interval)
+                self.continuous.setChecked(True)
+            else:
+                log.error("启动时自动运行：方案里没有流程「%s」，连续运行没有开始", cfg.flow)
+        log.info("启动时自动运行：%s", self.solution.path)
+        self.toggle_run_mode(True)
+        self._quiet_gen = self._mode_gen
+        return True
 
     def _report_bug(self) -> None:
         from .bug_report_dialog import BugReportDialog
@@ -1524,7 +1554,19 @@ class MainWindow(QMainWindow):
         r = self.runner
         if r is None:
             return
+        if not self.run_mode:
+            r.engine.reload_nodes(r.branch_only(node_id))
         r.trigger_source(node_id, Trigger(TriggerSource.MANUAL))
+
+    def _run_manually(self) -> None:
+        """手动运行一次（F5）：编辑模式下脚本从头执行，磁盘上刚更新的标定文件之类才读得到。
+
+        自动运行和连续运行走 ``run_once``，不重新加载；运行模式下只是多一次触发，也不重新加载。
+        """
+        r = self.runner
+        if r is not None and not self.run_mode and not self.mode_switching:
+            r.engine.reload_nodes()
+        self.run_once()
 
     def run_once(self) -> None:
         r = self.runner
@@ -1592,7 +1634,10 @@ class MainWindow(QMainWindow):
         self.act_run_mode.setEnabled(True)
         self.act_run.setEnabled(True)
         if on and errors:
-            QMessageBox.warning(self, tr("Run mode"), tr("Started with problems:\n") + "\n".join(errors))
+            if gen == self._quiet_gen:               # 启动时自动运行：弹窗没人点，后面的连续运行就开始不了
+                log.warning("启动时自动运行：已进入运行模式，有 %d 个问题：%s", len(errors), "；".join(errors))
+            else:
+                QMessageBox.warning(self, tr("Run mode"), tr("Started with problems:\n") + "\n".join(errors))
         self._apply_mode_ui(on)
         if not on:
             # 退出运行模式时相机关了、模型放了：后台重新准备好，下次运行或再进运行模式不用再等

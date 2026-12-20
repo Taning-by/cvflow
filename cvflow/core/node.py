@@ -280,6 +280,13 @@ class Node:
         真正运行时还会照常再试一次。
         """
 
+    def reload(self) -> None:  # noqa: B027
+        """可选钩子：之前一次性加载好的东西作废，下一次 ``setup`` / ``process`` 时重新加载。
+
+        进入运行模式、手动运行一次、试运行之前会调用它（见 ``Engine.reload_nodes``），连续触发时不调用。
+        只做个标记、不要在这里真正去加载：它在界面线程里被调用，那时节点也可能正在别的线程里执行。
+        """
+
     def setup(self, ctx: "RunContext | None" = None) -> None:  # noqa: B027
         """Acquire resources (open camera, load model). Called once before running."""
 

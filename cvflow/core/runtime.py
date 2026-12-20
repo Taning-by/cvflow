@@ -157,6 +157,10 @@ class FlowRunner:
     def start(self) -> list[str]:
         if self.running:
             return []
+        # 编辑模式下跑过的节点已经 setup 过了：要重新加载的那些再 setup 一次，
+        # 现在就加载好，出错也现在就报，不留到第一个触发
+        for node in self.engine.reload_nodes():
+            node._is_setup = False
         errors = self.engine.setup_nodes()
         self._stop.clear()
         self._thread = threading.Thread(target=self._worker, name=f"flow-{self.name}", daemon=True)
