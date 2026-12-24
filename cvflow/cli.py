@@ -614,6 +614,8 @@ def cmd_serve(args) -> int:
     for r in runners.values():
         r.stop()
     mgr.shutdown()
+    from .camera.manager import camera_manager
+    camera_manager.close_all()
     print("已停止")
     return 0
 

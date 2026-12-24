@@ -88,6 +88,7 @@ class MainWindow(QMainWindow):
         self._code_applied = ""                    # 已应用的脚本原文，用来判断"有没有改动"
         self._default_docks = False
         self._preloading: set[int] = set()      # 正在后台加载模型的节点（按对象），避免重复开线程
+        self._preload_threads: set[threading.Thread] = set()   # 收尾时要等它们做完（见 _wait_preloads）
         # 插件菜单里列的文件夹（启动时从软件设置读出来，加载新文件夹时追加），以及其中取消了勾选、
         # 等「重新加载插件」时才卸掉的那些。见下面 plugins 一节。
         self._plugin_dirs: list[str] = []
@@ -1054,6 +1055,9 @@ class MainWindow(QMainWindow):
         self._mode_gen += 1
         if thread is not None:
             thread.join()
+        # 后台预加载正在打开相机时，节点还没记成初始化过，下面的收尾会跳过它，
+        # 等它打开完就没人关了。先等它做完
+        self._wait_preloads()
         self.act_run_mode.setEnabled(True)
         if self.run_mode:
             self.run_mode = False
@@ -1094,6 +1098,14 @@ class MainWindow(QMainWindow):
         self._dirty = False
         self._update_title()
         self._preload_all()                     # 打开方案就开始加载模型、打开相机，等用户点运行时通常已经就绪
+
+    def _wait_preloads(self, timeout: float = 15.0) -> None:
+        deadline = time.monotonic() + timeout
+        for t in list(self._preload_threads):
+            t.join(max(0.0, deadline - time.monotonic()))
+            if t.is_alive():
+                log.warning("后台预加载 %s 秒内没做完，不再等它", timeout)
+                return
 
     def _preload_all(self) -> None:
         if self.solution is None:
@@ -1206,6 +1218,10 @@ class MainWindow(QMainWindow):
         s.setValue("center_sizes", [int(x) for x in (self._center_sizes or self.center.sizes())])
         s.setValue("center_orientation", "v" if self.center.orientation() == Qt.Vertical else "h")
         self._teardown_current()
+        # 兜底：不管哪条路打开的相机，退出前都关掉。厂商 SDK 的句柄带着进程退出，
+        # Windows 上进程会卡在退出阶段关不掉，相机一直被占着，再开软件就报被占用
+        from ..camera.manager import camera_manager
+        camera_manager.close_all()
         self.log_panel.detach()
         event.accept()
 
@@ -1366,8 +1382,11 @@ class MainWindow(QMainWindow):
                     self.preload_message.emit(tr("{name}: ready ({ms:.0f} ms)").format(name=n.name, ms=ms))
             finally:
                 self._preloading.discard(id(n))
+                self._preload_threads.discard(threading.current_thread())
 
-        threading.Thread(target=work, name="cvflow-preload", daemon=True).start()
+        t = threading.Thread(target=work, name="cvflow-preload", daemon=True)
+        self._preload_threads.add(t)
+        t.start()
 
     def _node_result(self, node_id) -> object | None:
         """选中节点在最近一次运行里的结果，供参数面板的"本次输出"分组显示。"""

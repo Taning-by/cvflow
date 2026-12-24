@@ -119,6 +119,22 @@ class Camera(ABC):
     def wanted(self) -> bool:
         return self._wanted > 0
 
+    def shutdown(self, wait_s: float = 5.0) -> None:
+        """别的线程正拿着这台相机（打开到一半、正在取图）时，等它做完再关。
+
+        直接 close 会在 SDK 打开 / 取图的半路把句柄销毁：要么 SDK 卡死，要么打开的那边
+        做完以后又把相机开起来、再也没人关，进程退出时句柄还开着。等不到就照样关，免得退出卡住。
+        """
+        with self.wanting():
+            got = self._lock.acquire(timeout=wait_s)
+            try:
+                if not got:
+                    log.warning("相机 %s：%.0f 秒内没等到正在用它的线程放手，直接关闭", self.name, wait_s)
+                self.close()
+            finally:
+                if got:
+                    self._lock.release()
+
     @contextmanager
     def session(self):
         """流程主动取一帧的全过程（软触发 + 取图），中途不会被别人接手；借来的用完就还。"""

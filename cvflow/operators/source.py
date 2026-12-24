@@ -268,7 +268,13 @@ class CameraSource(Node):
             if cam.wanted:                       # 别的流程（比如标定）等着用这台相机：让它先取
                 time.sleep(min(0.02, timeout_s))
                 return None
-            img = cam.grab(timeout_s)
+            try:
+                img = cam.grab(timeout_s)
+            finally:
+                if cam.is_open:
+                    # 进运行模式时相机没开起来（开机时还没就绪）、后来由这里重连打开的：
+                    # 记为初始化过，停止运行、关软件时才会把它关掉
+                    self._is_setup = True
         except ListenerConflict:
             self._listen_denied = True
             self._release_listen()

@@ -149,7 +149,7 @@ class CameraManager:
     def _close_unshared(self, cam: Camera) -> None:
         """没有别的相机名还在共用它时才真的关。"""
         if not any(c is cam for c in self._cams.values()):
-            cam.close()
+            cam.shutdown()
 
     def _note_clash(self, name: str, cam: Camera, kind: str, config: dict[str, Any],
                     owner: tuple[str, str] | None) -> None:
@@ -186,9 +186,9 @@ class CameraManager:
 
     def close_all(self) -> None:
         with self._lock:
-            for cam in self._cams.values():
+            for cam in {id(c): c for c in self._cams.values()}.values():   # 几个相机名共用一台时只关一次
                 try:
-                    cam.close()
+                    cam.shutdown()
                 except Exception:
                     log.exception("关闭相机 %s 失败", cam.name)
             self._cams.clear()
